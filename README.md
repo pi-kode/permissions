@@ -4,9 +4,9 @@ Standalone `pi` governance extension providing tool permissions, planning mode, 
 
 ## What's new in 0.2.0
 
-- Start Plan mode with `/plan [task]`, from the permission picker, or by setting it as the default mode. Drafts are restored on restart and kept separate when branching.
-- Review the full draft before leaving Plan mode. You can give feedback or edit the draft without approving it; only approval of the unchanged revision restores the previous permission mode.
-- Plan mode also blocks executable hooks, project permission changes, and general-purpose subagents.
+- Toggle Plan mode with `/plan`: enter planning, then run it again to approve the draft or explicitly leave without approving it. Both choices restore the previous permission mode.
+- Review drafts as rendered Markdown in the terminal. Press `r` to toggle the source, or use `/plan-path` to show the full draft path on demand.
+- Drafts are restored on restart and kept separate when branching. Plan mode also blocks executable hooks, project permission changes, and general-purpose subagents.
 
 ## Capabilities
 
@@ -21,11 +21,11 @@ Run `/permissions` or `/permissions mode` to open the mode picker, or switch dir
 - **Safe** (`safe`, default): automatically allows workspace reads (`Read`, `Glob`, `Grep`, `TaskGet`, `TaskList`, `TaskOutput` within the workspace), read-only subagents (`Explore`, `Plan`), and workflow tools. File mutations, shell commands, and other operations require approval unless matched by an `allow` rule.
 - **Ask Everything** (`ask`): requires approval before every tool call, including reads and calls covered by `allow` rules. Session approvals are not reused. Explicit `deny` rules still block.
 - **Full Access** (`fullAccess`): allows operations without approval, including those covered by `ask` rules. Explicit `deny` rules still apply. Full Access does not grant operating-system privileges or bypass external sandboxes.
-- **Plan** (`plan`): blocks source edits and shell while the agent researches and drafts a plan. Leaving requires explicit approval of the reviewed revision.
+- **Plan** (`plan`): blocks source edits and shell while the agent researches and drafts a plan. Restore the previous mode by approving the reviewed revision or explicitly leaving without approval via `/plan`.
 
 Legacy modes (`acceptEdits`, `dontAsk`, `bypassPermissions`) remain supported; legacy `default` session state is normalized to `safe` on restore. Mode selection is persisted per session branch.
 
-Use `/permissions status` to inspect the active mode, loaded rules, session approval count, and session wildcard rules. While in Plan mode, use `ExitPlanMode` to request review instead of opening the mode picker.
+Use `/permissions status` to inspect the active mode, loaded rules, session approval count, and session wildcard rules. While in Plan mode, use `/plan` to open the review instead of the mode picker. The agent can request approval with `ExitPlanMode`.
 
 #### Interactive approvals and session grants
 
@@ -51,11 +51,17 @@ Rules are evaluated in order: `deny`, then `ask`, then `allow`.
 
 ### 2. Planning mode and user clarification
 
-Enter with **`/plan [task]`**, the `/permissions` mode picker, or **`EnterPlanMode`**. `/plan` without a task waits for input. Set `permissions.defaultMode` to `plan` to start new sessions in Plan mode with Safe as the return mode.
+| Command | Behavior |
+| --- | --- |
+| `/plan` | Enter Plan mode. If already planning, open the review or leave without approving, even if no draft has been written. |
+| `/plan <task>` | Enter Plan mode if needed and send a planning task to the assistant. |
+| `/plan-path` | Show the full path of the current or most recent draft. |
 
-- The extension shows the draft path and planning status near the composer. Each new plan gets its own private draft. Navigating to a branch with an inherited draft copies it before that branch can edit; restarting on the same branch restores the draft without restoring its outstanding review.
-- Plan mode allows permission-checked reads, read-only subagents, workflow metadata tools, and `Write` or `Edit` on the exact draft path shown in the UI. It blocks other writes, unknown tools, shell (including `!` and background launches), executable lifecycle hooks, and changes to project permission rules. Entry is refused while tracked mutating tools, hooks, or background jobs are active. This is a tool policy, not an OS sandbox; it cannot stop external processes.
-- **`ExitPlanMode`** shows the full revision and names the permission mode that approval restores. In the terminal, scroll with arrow or page keys, move focus with Tab, and dismiss with Esc. RPC clients can use the standard selection and editing dialogs. **Keep planning** accepts optional feedback; **Edit plan** saves changes for a fresh review. Neither action approves. Only accepting the current, unchanged revision leaves Plan mode. The agent receives a snapshot of the approved text and can act on it on the next turn. Approval grants no additional tool permissions beyond the named return mode.
+You can also enter from the `/permissions` mode picker or with `EnterPlanMode`. Set `permissions.defaultMode` to `plan` to start new sessions in Plan mode with Safe as the return mode.
+
+- The composer shows the planning status. Use **`/plan-path`** to reveal the full draft path on demand. Each new plan gets its own private draft. Navigating to a branch with an inherited draft copies it before that branch can edit; restarting on the same branch restores the draft without restoring its outstanding review.
+- Plan mode allows permission-checked reads, read-only subagents, workflow metadata tools, and `Write` or `Edit` on the designated draft only. It blocks other writes, unknown tools, shell (including `!` and background launches), executable lifecycle hooks, and changes to project permission rules. Entry is refused while tracked mutating tools, hooks, or background jobs are active. This is a tool policy, not an OS sandbox; it cannot stop external processes.
+- The review opened by **`/plan`** or **`ExitPlanMode`** shows the full revision and names the permission mode that approval restores. In the terminal, it renders the draft as Markdown in your pi theme. Press `r` to toggle source, use arrow or page keys to scroll, Tab to move focus, and Esc to dismiss. RPC clients get the draft as text. **Keep planning** accepts optional feedback; **Edit plan** saves changes for a fresh review. The agent's `ExitPlanMode` tool can leave only after explicit approval of the unchanged revision. The **Leave without approving** action is available only through the user's `/plan` command; it restores the prior mode without marking the draft approved or starting a turn. Approving via `/plan` also does not start a turn; the reviewed snapshot is available to the assistant on the next prompt.
 - **`AskUserQuestion`** asks 1–4 structured single-select questions (each with 2–4 options plus a custom free-text option) via TUI/RPC UI. Fails explicitly in unattended/non-UI sessions.
 
 ### 3. Lifecycle hooks

@@ -4,6 +4,7 @@ import { constants, renameSync } from 'node:fs';
 import { lstat, mkdir, open, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { dirname, join, relative, sep } from 'node:path';
 import type { ExtensionContext } from '@earendil-works/pi-coding-agent';
+import { Text } from '@earendil-works/pi-tui';
 import type { GovernanceRuntime, PlanState } from '../runtime/governance.ts';
 import type { PlanReviewRequest } from '../runtime/approvals.ts';
 import { modes } from '../runtime/config.ts';
@@ -125,10 +126,11 @@ export class Planning {
     }
   }
 
-  async requestReview(ctx: ExtensionContext, signal?: AbortSignal) {
+  async requestReview(ctx: ExtensionContext, signal?: AbortSignal, userExit = false) {
     const r = this.runtime;
     const state = r.state;
     const plan = state.plan;
+    if (!r.ready || this.entering || this.handoffPending) throw Error('Wait for the permission transition to finish');
     if (state.mode !== 'plan' || !plan?.planId) throw Error('Enter plan mode first');
     if (this.review) throw Error('A plan review is already open');
     if (this.inFlight.size) throw Error('Wait for plan writes to finish before requesting review');
@@ -138,22 +140,27 @@ export class Planning {
     const reviewSignal = AbortSignal.any([controller.signal, ...[signal, ctx.signal].filter((s): s is AbortSignal => !!s)]);
     const branch = ctx.sessionManager.getLeafId();
     const current = () => this.review === controller && !reviewSignal.aborted && r.ready &&
-      r.state === state && r.state.mode === 'plan' && r.state.plan === plan && ctx.sessionManager.getLeafId() === branch;
+      r.state === state && r.state.mode === 'plan' && r.state.plan === plan && ctx.sessionManager.getLeafId() === branch &&
+      (!userExit || ctx.isIdle());
     const saved = () => textResult('Plan saved; approval required. Remain in plan mode.', { approved: false });
     try {
       const bytes = await draftBytes(plan.path);
-      const body = bytes?.toString('utf8');
-      if (!bytes || !body?.trim()) throw Error('Write a non-empty plan before requesting approval');
-      if (!bytes.equals(Buffer.from(body))) throw Error('The plan must be UTF-8 text');
+      const body = bytes?.toString('utf8') ?? '';
+      if (!userExit && !body.trim()) throw Error('Write a non-empty plan before requesting approval');
+      if (bytes && !bytes.equals(Buffer.from(body))) throw Error('The plan must be UTF-8 text');
       if (!current() || !ctx.hasUI) return saved();
       const request: PlanReviewRequest = {
-        requestId: randomUUID(), planId: plan.planId, revision: hash(bytes), body, returnMode: plan.previousMode,
+        requestId: randomUUID(), planId: plan.planId, revision: hash(bytes ?? body), body, returnMode: plan.previousMode,
       };
       r.status(ctx);
-      const response = await r.approvals.review(ctx, request, reviewSignal);
+      const response = await r.approvals.review(ctx, request, reviewSignal, userExit);
       if (!current() || !ctx.hasUI || response.requestId !== request.requestId || response.planId !== request.planId ||
           response.revision !== request.revision || response.returnMode !== request.returnMode) return saved();
-      if (response.decision === 'dismiss') return saved();
+      if (response.decision === 'leave' && userExit) {
+        r.persist({ ...state, mode: request.returnMode, plan: { ...plan, status: 'rejected' } });
+        return textResult(`Plan mode ended without approving the draft. Restored ${request.returnMode}.`, { approved: false, left: true });
+      }
+      if (response.decision === 'dismiss' || !bytes || !body.trim()) return saved();
       if (response.decision === 'revise') {
         return response.feedback
           ? textResult(`Plan not approved. User feedback:\n${response.feedback}`, { approved: false, feedback: response.feedback })
@@ -204,16 +211,31 @@ export class Planning {
 
 export function registerPlanning(runtime: GovernanceRuntime): void {
   const planning = runtime.planning;
-  const description = (plan: PlanState) =>
-    `Plan mode active. Write the plan to ${plan.path}. Source edits and shell are blocked.${plan.task ? `\nTask: ${plan.task}` : ''}`;
+  const entryNotice = 'Plan mode active. Source edits and shell are blocked. Use /plan-path to see the draft location.';
   runtime.pi.registerCommand('plan', {
-    description: 'Enter Plan mode (source edits and shell blocked); optionally provide a task',
+    description: 'Enter Plan mode or review how to leave it; /plan <task> sends a planning task',
     handler: async (args, ctx) => {
-      if (!runtime.ready || !ctx.isIdle()) throw Error('Wait for the current operation to finish before entering plan mode');
+      if (!runtime.ready || !ctx.isIdle()) throw Error('Wait for the current operation to finish before changing plan mode');
       const task = args.trim();
-      const plan = await planning.enter(ctx, task || undefined);
-      ctx.ui.notify(description(plan), 'info');
+      if (runtime.state.mode === 'plan' && !task) {
+        const result = await planning.requestReview(ctx, undefined, true);
+        const content = result.content[0].text;
+        if (result.details.approved || result.details.left || result.details.feedback) {
+          runtime.pi.sendMessage({ customType: 'code-compat:plan', content, display: false });
+        }
+        ctx.ui.notify(result.details.approved ? 'Plan approved. Previous permissions restored.' : content, 'info');
+        return;
+      }
+      await planning.enter(ctx, task || undefined);
+      ctx.ui.notify(entryNotice, 'info');
       if (task) runtime.pi.sendUserMessage(task);
+    },
+  });
+  runtime.pi.registerCommand('plan-path', {
+    description: 'Show the full path of the current or last plan draft',
+    handler: async (_args, ctx) => {
+      const path = runtime.ready ? runtime.state.plan?.path : undefined;
+      ctx.ui.notify(path ?? 'No plan draft is available.', 'info');
     },
   });
   runtime.register(
@@ -224,8 +246,14 @@ export function registerPlanning(runtime: GovernanceRuntime): void {
     async (input, ctx) => {
       const plan = await planning.enter(ctx, input.task);
       planning.phase = 'Researching';
-      return textResult(description(plan), { plan });
+      return textResult(
+        `Plan mode active. Write the plan to ${plan.path}. Source edits and shell are blocked.${plan.task ? `\nTask: ${plan.task}` : ''}`,
+        { plan },
+      );
     },
+    (result, _options, _theme, { isError }) => new Text(
+      isError ? result.content.flatMap(block => block.type === 'text' ? [block.text] : []).join('\n') : entryNotice, 0, 0,
+    ),
   );
 
   runtime.register(

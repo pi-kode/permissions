@@ -114,7 +114,7 @@ export function installGovernance(pi: ExtensionAPI, createSession = createAgentS
       let value = rest.join(' ');
       const epoch = r.planning.generation;
       if (!operation || (operation === 'mode' && !value)) {
-        if (r.state.mode === 'plan') throw Error('ExitPlanMode approval is required');
+        if (r.state.mode === 'plan') throw Error('Use /plan to leave Plan mode, or ExitPlanMode to request approval');
         if (!ctx.hasUI) throw Error('Use /permissions mode safe, ask or fullAccess');
         const selected = await ctx.ui.select('Permission mode', choices);
         if (!selected || epoch !== r.planning.generation) return;
@@ -130,7 +130,7 @@ export function installGovernance(pi: ExtensionAPI, createSession = createAgentS
           if (!ctx.isIdle()) throw Error('Wait for the current operation to finish before entering plan mode');
           await r.planning.enter(ctx);
         } else {
-          if (r.state.mode === 'plan') throw Error('ExitPlanMode approval is required');
+          if (r.state.mode === 'plan') throw Error('Use /plan to leave Plan mode, or ExitPlanMode to request approval');
           r.persist({ ...r.state, mode: value as any });
           grants.clear();
         }

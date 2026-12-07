@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import { initTheme } from '@earendil-works/pi-coding-agent';
+import { getCapabilities, setCapabilities } from '@earendil-works/pi-tui';
 import { decide, shellWords, withoutRedundantCd } from '../lib/src/extensions/policy.ts';
 import install from '../lib/src/features/permissions.ts';
 import { loadConfig } from '../lib/src/runtime/config.ts';
@@ -192,6 +194,109 @@ test('command, tool and configured startup share entry; re-entry keeps the draft
   assert.notEqual(h.runtime.state.plan.planId, first.planId);
   await assert.rejects(readFile(h.runtime.state.plan.path), { code: 'ENOENT' });
   await assert.rejects(h.commands.get('permissions').handler('mode fullAccess', h.ctx), /ExitPlanMode/);
+});
+
+test('/plan enters quietly and /plan-path reveals the full draft path only on request', async t => {
+  const h = await harness(install);
+  t.after(() => h.close());
+  const notices: string[] = [];
+  const widgets: string[][] = [];
+  h.ctx.ui.notify = (message: string) => notices.push(message);
+  h.ctx.ui.setWidget = (_key: string, lines?: string[]) => { if (lines) widgets.push(lines); };
+  await h.commands.get('plan-path').handler('', h.ctx);
+  assert.match(notices[0], /No plan draft/);
+  await h.commands.get('plan').handler('', h.ctx);
+  const path = h.runtime.state.plan.path;
+  assert.equal(h.runtime.state.mode, 'plan');
+  assert.deepEqual(h.prompts, []);
+  assert.match(notices[1], /\/plan-path/);
+  assert.ok(widgets.length > 0);
+  assert.ok(![...notices, ...widgets.flat()].some(line => line.includes(path)));
+  const [before] = await h.emit('before_agent_start');
+  assert.equal(before.message.display, false);
+  assert.ok(before.message.content.includes(path));
+  const result = await h.call('EnterPlanMode', {});
+  assert.ok(result.content[0].text.includes(path));
+  const tool = h.tools.get('EnterPlanMode');
+  const shown = tool.renderResult(result, { expanded: true }, {}, { isError: false }).render(200).join('\n');
+  assert.match(shown, /\/plan-path/);
+  assert.ok(!shown.includes(path));
+  await h.commands.get('plan-path').handler('', h.ctx);
+  assert.equal(notices.at(-1), path);
+});
+
+test('/plan approves the reviewed revision without starting a turn', async t => {
+  const h = await harness(install);
+  t.after(() => h.close());
+  const { path, body } = await draft(h);
+  const messages: any[] = [];
+  h.pi.sendMessage = (...args: any[]) => messages.push(args);
+  h.answers.push(acceptSafe);
+  await h.commands.get('plan').handler('', h.ctx);
+  assert.equal(h.runtime.state.mode, 'safe');
+  assert.equal(h.runtime.state.plan.status, 'approved');
+  assert.equal(await readFile(h.runtime.state.plan.approvedRevision.path, 'utf8'), body);
+  assert.equal(await readFile(path, 'utf8'), body);
+  assert.deepEqual(h.prompts, []);
+  assert.equal(messages.length, 1);
+  assert.equal(messages[0][0].display, false);
+  assert.ok(messages[0][0].content.endsWith(body));
+  assert.notEqual(messages[0][1]?.triggerTurn, true);
+});
+
+test('/plan explicitly leaves without approving; ExitPlanMode cannot make that choice', async t => {
+  const h = await harness(install);
+  t.after(() => h.close());
+  await h.commands.get('permissions').handler('mode ask', h.ctx);
+  const { path, body } = await draft(h);
+  const leave = 'Leave without approving (restore Ask Everything)';
+  h.ctx.ui.select = async (_question: string, options: string[]) => {
+    assert.ok(!options.includes(leave));
+    return leave; // A spoofed/unlisted answer cannot exit through the tool.
+  };
+  assert.equal((await h.call('ExitPlanMode', {})).details.approved, false);
+  assert.equal(h.runtime.state.mode, 'plan');
+  h.ctx.ui.select = async () => undefined;
+  await h.commands.get('plan').handler('', h.ctx);
+  assert.equal(h.runtime.state.mode, 'plan');
+  h.ctx.ui.select = async (_question: string, options: string[]) => {
+    assert.equal(options[0], 'Keep planning');
+    assert.ok(options.includes(leave));
+    return leave;
+  };
+  await h.commands.get('plan').handler('', h.ctx);
+  assert.equal(h.runtime.state.mode, 'ask');
+  assert.equal(h.runtime.state.plan.status, 'rejected');
+  assert.equal(h.runtime.state.plan.approvedRevision, undefined);
+  assert.equal(await readFile(path, 'utf8'), body);
+  assert.deepEqual(h.prompts, []);
+});
+
+test('/plan can leave before a draft is written but ignores late answers after a branch change', async t => {
+  const h = await harness(install);
+  t.after(() => h.close());
+  const command = h.commands.get('plan');
+  const leave = 'Leave without approving (restore Safe)';
+  await command.handler('', h.ctx);
+  let finish!: (answer: string) => void;
+  let opened!: () => void;
+  const dialogOpened = new Promise<void>(resolve => { opened = resolve; });
+  h.ctx.ui.select = (_question: string, options: string[]) => new Promise<string>(resolve => {
+    assert.deepEqual(options, ['Keep planning', leave]);
+    finish = resolve;
+    opened();
+  });
+  const stale = command.handler('', h.ctx);
+  await dialogOpened;
+  await h.emit('session_tree');
+  finish(leave);
+  await stale;
+  assert.equal(h.runtime.state.mode, 'plan');
+  h.ctx.ui.select = async () => leave;
+  await command.handler('', h.ctx);
+  assert.equal(h.runtime.state.mode, 'safe');
+  assert.equal(h.runtime.state.plan.approvedRevision, undefined);
+  await assert.rejects(readFile(h.runtime.state.plan.path), { code: 'ENOENT' });
 });
 
 test('the mode picker enters planning without sending a prompt', async t => {
@@ -422,10 +527,17 @@ test('aborting a review invalidates its editor reply without waiting for the edi
   assert.equal((await h.call('ExitPlanMode', {})).details.approved, true);
 });
 
-test('terminal review scrolls a long plan with actions visible; Esc does not approve', async t => {
+test('terminal review renders Markdown, keeps source and actions accessible, and dismisses without approval', async t => {
   const h = await harness(install);
   t.after(() => h.close());
-  await draft(h, Array.from({ length: 100 }, (_, i) => `Plan step ${i + 1}`).join('\n'));
+  initTheme('dark');
+  const capabilities = getCapabilities();
+  setCapabilities({ ...capabilities, hyperlinks: true });
+  t.after(() => setCapabilities(capabilities));
+  const { path, body } = await draft(h, [
+    '# Review objective', '', '**Important** [link](https://example.com)\x1b[2J', '',
+    ...Array.from({ length: 100 }, (_, i) => `- Plan step ${i + 1}`),
+  ].join('\n'));
   h.ctx.ui.custom = async (factory: any) => new Promise(resolve => {
     const matching: Record<string, string> = {
       '\t': 'tui.input.tab', 'pgdown': 'tui.select.pageDown', '\r': 'tui.input.submit',
@@ -435,8 +547,20 @@ test('terminal review scrolls a long plan with actions visible; Esc does not app
     }, resolve);
     const initial = panel.render(80).join('\n');
     assert.ok(initial.includes('› Keep planning'));
-    assert.ok(initial.includes('Plan step 1'));
-    assert.ok(!initial.includes('Plan step 100'));
+    assert.match(initial, /Rendered · Lines/);
+    assert.match(initial, /Review objective/);
+    assert.match(initial, /Important/);
+    assert.match(initial, /Plan step 1/);
+    assert.match(initial, /\\u001b\[2J/);
+    assert.doesNotMatch(initial, /# Review objective|\*\*Important\*\*|Plan step 100|\x1b(?:\]8|\[2J)/);
+    panel.handleInput('r');
+    const source = panel.render(80).join('\n');
+    assert.match(source, /Source · Lines/);
+    assert.match(source, /# Review objective/);
+    assert.match(source, /\*\*Important\*\* \[link\]\(https:\/\/example\.com\)/);
+    assert.doesNotMatch(source, /\x1b/);
+    panel.handleInput('r');
+    assert.match(panel.render(60).join('\n'), /Rendered · Lines/);
     for (let i = 0; i < 10; i++) {
       panel.handleInput('pgdown');
       panel.render(80);
@@ -450,5 +574,6 @@ test('terminal review scrolls a long plan with actions visible; Esc does not app
     panel.dispose();
   });
   assert.equal((await h.call('ExitPlanMode', {})).details.approved, false);
+  assert.equal(await readFile(path, 'utf8'), body);
   assert.equal((await h.emit('tool_call', sourceEdit))[0].block, true);
 });

@@ -1,4 +1,5 @@
-import { truncateToVisualLines, type ExtensionContext } from '@earendil-works/pi-coding-agent';
+import { getMarkdownTheme, truncateToVisualLines, type ExtensionContext } from '@earendil-works/pi-coding-agent';
+import { Markdown } from '@earendil-works/pi-tui';
 
 import type { Mode } from './config.ts';
 
@@ -13,7 +14,7 @@ export interface PlanReviewRequest {
 }
 
 export type PlanReviewResponse = Pick<PlanReviewRequest, 'requestId' | 'planId' | 'revision' | 'returnMode'> & (
-  | { decision: 'accept' | 'dismiss' }
+  | { decision: 'accept' | 'dismiss' | 'leave' }
   | { decision: 'revise'; feedback?: string }
   | { decision: 'edit'; body: string }
 );
@@ -43,7 +44,9 @@ function selectReview(
     let offset = 0;
     let pageSize = 1;
     let widthCache = 0;
+    let showSource = false;
     let lines: string[] = [];
+    const markdown = new Markdown(body, 0, 0, getMarkdownTheme());
     const cancel = () => done(undefined);
     if (signal.aborted) cancel();
     else signal.addEventListener('abort', cancel, { once: true });
@@ -52,20 +55,30 @@ function selectReview(
       render(width) {
         if (width !== widthCache) {
           widthCache = width;
-          lines = wrap(body, width);
+          // Keep the approval surface non-interactive: remove Markdown's terminal hyperlinks.
+          lines = showSource ? wrap(body, width) : markdown.render(width).map(
+            line => line.replace(/\x1b\]8;;[^\x1b\x07]*(?:\x1b\\|\x07)/g, ''),
+          );
         }
         const heading = wrap(`${title}\n${effect}`, width);
         const actions = options.flatMap((label, index) => wrap(`${selected === index ? '›' : ' '} ${label}`, width));
-        const hint = wrap('↑↓ / PgUp / PgDn: scroll · Tab: focus · Enter: choose · Esc: dismiss', width);
+        const toggle = showSource ? 'rendered view' : 'source view';
+        const hint = wrap(`↑↓ / PgUp / PgDn: scroll · r: ${toggle} · Tab: focus · Enter: choose · Esc: dismiss`, width);
         pageSize = Math.max(1, tui.terminal.rows - heading.length - actions.length - hint.length - 4);
         offset = Math.max(0, Math.min(offset, lines.length - pageSize));
-        return [...heading, '', ...lines.slice(offset, offset + pageSize),
-          ...wrap(`Lines ${offset + 1}–${Math.min(offset + pageSize, lines.length)} of ${lines.length}`, width), ...actions, ...hint];
+        const start = lines.length ? offset + 1 : 0;
+        const end = Math.min(offset + pageSize, lines.length);
+        const range = wrap(`${showSource ? 'Source' : 'Rendered'} · Lines ${start}–${end} of ${lines.length}`, width);
+        return [...heading, '', ...lines.slice(offset, end), ...range, ...actions, ...hint];
       },
       handleInput(data: string) {
         if (data === '\x1b' || keys.matches(data, 'tui.select.cancel')) return cancel();
         if (data === '\r' || data === '\n' || keys.matches(data, 'tui.input.submit')) return done(options[selected]);
-        if (keys.matches(data, 'tui.input.tab')) selected = (selected + 1) % options.length;
+        if (data === 'r') {
+          showSource = !showSource;
+          offset = 0;
+          widthCache = 0;
+        } else if (keys.matches(data, 'tui.input.tab')) selected = (selected + 1) % options.length;
         else if (data === '\x1b[Z') selected = (selected + options.length - 1) % options.length;
         else if (keys.matches(data, 'tui.select.up')) offset--;
         else if (keys.matches(data, 'tui.select.down')) offset++;
@@ -73,7 +86,7 @@ function selectReview(
         else if (keys.matches(data, 'tui.select.pageDown')) offset += pageSize;
         tui.requestRender();
       },
-      invalidate() { widthCache = 0; },
+      invalidate() { widthCache = 0; markdown.invalidate(); },
       dispose() { signal.removeEventListener('abort', cancel); },
     };
   }, { blocked: { kind: 'question', message: title } });
@@ -105,19 +118,26 @@ export class Approvals {
     });
   }
 
-  review(ctx: ExtensionContext, request: PlanReviewRequest, signal: AbortSignal): Promise<PlanReviewResponse> {
+  review(ctx: ExtensionContext, request: PlanReviewRequest, signal: AbortSignal, allowLeave = false): Promise<PlanReviewResponse> {
     const { body, ...identity } = request;
     const dismiss = { ...identity, decision: 'dismiss' } as const;
     return this.enqueue(() => dismissOnAbort<PlanReviewResponse>(signal, dismiss, async () => {
       if (!ctx.hasUI || signal.aborted) return dismiss;
       const [mode, effect] = returnModes[request.returnMode];
       const accept = `Approve and continue in ${mode}`;
+      const leave = `Leave without approving (restore ${mode})`;
+      const hasDraft = !!body.trim();
+      const options = ['Keep planning'];
+      if (hasDraft) options.push('Edit plan', accept);
+      if (allowLeave) options.push(leave);
       // Standard UI transport binds each reply to its own dialog ID. Never parse a title to route approval.
       const answer = await selectReview(
-        ctx, `Review plan · Revision ${request.revision.slice(0, 12)}`, `${mode}: ${effect}`, terminalText(body),
-        ['Keep planning', 'Edit plan', accept], signal,
+        ctx, hasDraft ? `Review plan · Revision ${request.revision.slice(0, 12)}` : 'Leave Plan mode?',
+        `${mode}: ${effect}`, hasDraft ? terminalText(body) : 'There is no draft to approve yet.', options, signal,
       );
       if (signal.aborted) return dismiss;
+      if (allowLeave && answer === leave) return { ...identity, decision: 'leave' };
+      if (!hasDraft) return dismiss;
       if (answer === accept) return { ...identity, decision: 'accept' };
       if (answer === 'Keep planning') {
         const feedback = (await ctx.ui.input('Optional feedback for the plan', '', { signal }))?.trim();

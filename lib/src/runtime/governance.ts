@@ -123,7 +123,7 @@ export class GovernanceRuntime {
     ctx.ui.setStatus('code-compat', plan ? 'Plan mode · source edits and shell blocked' : `PK ${this.state.mode}`);
     ctx.ui.setWidget?.('code-compat:plan', plan ? [
       `Plan mode · source edits and shell blocked · ${this.planning.reviewing ? 'Waiting for approval' : this.planning.phase}`,
-      this.state.plan?.path ?? 'Draft unavailable',
+      this.state.plan ? 'Use /plan-path to see the draft location' : 'Draft unavailable',
     ] : undefined);
   }
 
@@ -137,6 +137,7 @@ export class GovernanceRuntime {
     description: string,
     write: boolean,
     backend: (input: any, ctx: ExtensionContext, signal?: AbortSignal) => Promise<ReturnType<typeof textResult>>,
+    renderResult?: ToolDefinition<any, any>['renderResult'],
   ): void {
     this.tools.add(name);
     const tool: ToolDefinition<any, any> = {
@@ -145,6 +146,7 @@ export class GovernanceRuntime {
       description,
       parameters: schema,
       executionMode: write ? 'sequential' : 'parallel',
+      ...(renderResult ? { renderResult } : {}),
       execute: async (_id, raw, signal, _update, ctx) => {
         if (!this.ready) throw new Error('Governance runtime is unavailable');
         const input: any = structuredClone(raw);
