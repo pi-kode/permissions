@@ -1,70 +1,239 @@
 import { Type } from 'typebox';
-import { join, resolve } from 'node:path';
-import type { GovernanceRuntime } from '../runtime/governance.ts';
-import { canonical, hash, optionalText, textResult, humanReadable } from '../runtime/utils.ts';
+import { randomUUID } from 'node:crypto';
+import { constants, renameSync } from 'node:fs';
+import { lstat, mkdir, open, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { dirname, join, relative, sep } from 'node:path';
+import type { ExtensionContext } from '@earendil-works/pi-coding-agent';
+import type { GovernanceRuntime, PlanState } from '../runtime/governance.ts';
+import type { PlanReviewRequest } from '../runtime/approvals.ts';
+import { modes } from '../runtime/config.ts';
+import { atomicWrite, canonical, hash, safePlanFile, textResult, humanReadable } from '../runtime/utils.ts';
 import { object } from '../runtime/schema.ts';
 
-export function registerPlanning(runtime: GovernanceRuntime): void {
-  runtime.register(
-    object({}),
-    'EnterPlanMode',
-    'Enter read-only planning. Shell/unknown tools are blocked. Only the designated plan file may be edited. ExitPlanMode requires explicit UI approval of its content hash.',
-    true,
-    async () => {
-      if (runtime.state.mode !== 'plan') {
-        const path = await canonical(join(runtime.store, 'plans', 'plan.md'));
-        runtime.state.plan = { path, previousMode: runtime.state.mode, status: 'draft' };
-        runtime.state.mode = 'plan';
-        runtime.persist();
-      } else if (!runtime.state.plan) {
-        runtime.state.plan = {
-          path: await canonical(join(runtime.store, 'plans', 'plan.md')),
-          previousMode: 'safe',
-          status: 'draft',
-        };
-        runtime.persist();
+const uuid = /^[a-f0-9-]{36}$/;
+
+async function draftBytes(path: string): Promise<Buffer | undefined> {
+  try {
+    await lstat(path);
+    if (!(await safePlanFile(path))) throw Error('Plan artifact is not a private regular file');
+    const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      const info = await file.stat();
+      if (!info.isFile() || info.nlink !== 1) throw Error('Plan artifact is not a private regular file');
+      return await file.readFile();
+    } finally {
+      await file.close();
+    }
+  } catch (error: any) {
+    if (error.code === 'ENOENT') return;
+    throw error;
+  }
+}
+
+export class Planning {
+  private epoch = 0;
+  private entry?: object;
+  private review?: AbortController;
+  handoffPending = false;
+  phase = 'Waiting for input';
+  readonly inFlight = new Set<string>();
+  effects = 0;
+
+  private readonly runtime: GovernanceRuntime;
+
+  constructor(runtime: GovernanceRuntime) {
+    this.runtime = runtime;
+  }
+
+  get entering() { return this.entry !== undefined; }
+  get reviewing() { return this.review !== undefined; }
+  get restricted() { return this.entering || this.handoffPending || this.runtime.state.mode === 'plan'; }
+  get generation() { return this.epoch; }
+
+  invalidate(): void {
+    this.epoch++;
+    this.entry = undefined;
+    this.handoffPending = false;
+    const review = this.review;
+    this.review = undefined;
+    review?.abort();
+    this.phase = 'Waiting for input';
+  }
+
+  private async checkJobs(): Promise<void> {
+    if (this.inFlight.size || this.effects) throw Error('Wait for active tools or hooks to finish before entering plan mode');
+    // The tasks extension records running status before spawning and clears it on completion.
+    const root = join(this.runtime.store, 'jobs');
+    let files: string[];
+    try {
+      files = await readdir(root);
+    } catch (error: any) {
+      if (error.code === 'ENOENT') return;
+      throw error;
+    }
+    for (const file of files.filter(name => /^[a-f0-9-]{36}\.json$/.test(name))) {
+      const job = JSON.parse(await readFile(join(root, file), 'utf8'));
+      if (job.status === 'running') throw Error(`Stop or wait for background job ${file.slice(0, -5)} before entering plan mode`);
+    }
+  }
+
+  async enter(ctx: ExtensionContext, task?: string, fork = false): Promise<PlanState> {
+    const r = this.runtime;
+    const state = r.state;
+    const epoch = this.epoch;
+    const current = state.mode === 'plan' ? state.plan : undefined;
+    const token = {};
+    if (this.entry) throw Error('Plan entry is already in progress');
+    this.entry = token;
+    try {
+      const store = await canonical(r.store);
+      const parts = current ? relative(dirname(store), current.path).split(sep) : [];
+      const modern = parts.length === 5 && parts[1] === 'plans' && uuid.test(parts[2]) &&
+        parts[2] === current?.planId && uuid.test(parts[3]) && parts[4] === 'draft.md';
+      const own = modern && parts[0] === relative(dirname(store), store);
+      if (current && own && !fork) {
+        if (epoch !== this.epoch || state !== r.state) throw Error('Session changed during plan entry');
+        return current;
       }
-      return textResult(
-        `Plan mode active. Write the plan to ${runtime.state.plan!.path}. Source edits and shell execution are blocked.`,
-        { plan: runtime.state.plan },
-      );
+      if (!current) await this.checkJobs();
+      const planId = current?.planId && uuid.test(current.planId) ? current.planId : randomUUID();
+      const directory = join(store, 'plans', planId, randomUUID());
+      await mkdir(directory, { recursive: true, mode: 0o700 });
+      const path = join(directory, 'draft.md');
+      if (!(await safePlanFile(path))) throw Error('Plan directory must not contain symlinks');
+      if (current) {
+        // Accept only files in this project's private session stores, including legacy plan.md.
+        if (!/^[a-f0-9]{24}$/.test(parts[0]) && parts[0] !== relative(dirname(store), store)) {
+          throw Error('Plan artifact is outside the private session store');
+        }
+        if (!modern && !(parts.length === 3 && parts[1] === 'plans' && parts[2] === 'plan.md')) {
+          throw Error('Invalid stored plan artifact');
+        }
+        const bytes = await draftBytes(current.path);
+        if (bytes) await atomicWrite(path, bytes);
+      }
+      if (epoch !== this.epoch || state !== r.state) throw Error('Session changed during plan entry');
+      const previousMode = current?.previousMode ?? (state.mode === 'plan' ? 'safe' : state.mode);
+      const plan: PlanState = {
+        planId, path, previousMode, status: 'draft', task: current?.task ?? task,
+      };
+      r.persist({ ...state, plan, mode: 'plan' });
+      r.status(ctx);
+      return plan;
+    } finally {
+      if (this.entry === token) this.entry = undefined;
+    }
+  }
+
+  async requestReview(ctx: ExtensionContext, signal?: AbortSignal) {
+    const r = this.runtime;
+    const state = r.state;
+    const plan = state.plan;
+    if (state.mode !== 'plan' || !plan?.planId) throw Error('Enter plan mode first');
+    if (this.review) throw Error('A plan review is already open');
+    if (this.inFlight.size) throw Error('Wait for plan writes to finish before requesting review');
+    if (!modes.includes(plan.previousMode) || (plan.previousMode as string) === 'plan') throw Error('Invalid plan return mode');
+    const controller = new AbortController();
+    this.review = controller;
+    const reviewSignal = AbortSignal.any([controller.signal, ...[signal, ctx.signal].filter((s): s is AbortSignal => !!s)]);
+    const branch = ctx.sessionManager.getLeafId();
+    const current = () => this.review === controller && !reviewSignal.aborted && r.ready &&
+      r.state === state && r.state.mode === 'plan' && r.state.plan === plan && ctx.sessionManager.getLeafId() === branch;
+    const saved = () => textResult('Plan saved; approval required. Remain in plan mode.', { approved: false });
+    try {
+      const bytes = await draftBytes(plan.path);
+      const body = bytes?.toString('utf8');
+      if (!bytes || !body?.trim()) throw Error('Write a non-empty plan before requesting approval');
+      if (!bytes.equals(Buffer.from(body))) throw Error('The plan must be UTF-8 text');
+      if (!current() || !ctx.hasUI) return saved();
+      const request: PlanReviewRequest = {
+        requestId: randomUUID(), planId: plan.planId, revision: hash(bytes), body, returnMode: plan.previousMode,
+      };
+      r.status(ctx);
+      const response = await r.approvals.review(ctx, request, reviewSignal);
+      if (!current() || !ctx.hasUI || response.requestId !== request.requestId || response.planId !== request.planId ||
+          response.revision !== request.revision || response.returnMode !== request.returnMode) return saved();
+      if (response.decision === 'dismiss') return saved();
+      if (response.decision === 'revise') {
+        return response.feedback
+          ? textResult(`Plan not approved. User feedback:\n${response.feedback}`, { approved: false, feedback: response.feedback })
+          : saved();
+      }
+      const matches = async () => (await draftBytes(plan.path))?.equals(bytes) ?? false;
+      if (!(await matches())) throw Error('Plan changed; review the new version');
+      if (!current()) return saved();
+      if (response.decision !== 'accept' && response.decision !== 'edit') return saved();
+      const editing = response.decision === 'edit';
+      const stagedPath = join(dirname(plan.path), `${editing ? 'edit' : 'approved'}-${request.requestId}.md`);
+      await writeFile(stagedPath, response.decision === 'edit' ? response.body : bytes, {
+        flag: 'wx', mode: editing ? 0o600 : 0o400,
+      });
+      let committed = false;
+      try {
+        if (!(await matches())) throw Error('Plan changed; review the new version');
+        if (!current() || !ctx.hasUI) return saved();
+        // No await between the identity check and the commit. Tool writes are held during review.
+        if (editing) {
+          renameSync(stagedPath, plan.path);
+          committed = true;
+          return textResult('Plan edited. Request a new review before implementation.', { approved: false });
+        }
+        r.persist({
+          ...state,
+          mode: request.returnMode,
+          plan: { ...plan, status: 'approved', approvedRevision: { path: stagedPath, revision: request.revision } },
+        });
+        committed = true;
+        // Calls queued in the same model response have not seen the approved snapshot yet.
+        this.handoffPending = !ctx.isIdle();
+        return textResult(
+          `Approved plan ${request.revision}. Continue in ${request.returnMode} using this reviewed revision:\n\n${body}`,
+          { approved: true, revision: request.revision },
+        );
+      } finally {
+        if (!committed) await rm(stagedPath, { force: true });
+      }
+    } finally {
+      if (this.review === controller) {
+        this.review = undefined;
+        r.status(ctx);
+      }
+    }
+  }
+}
+
+export function registerPlanning(runtime: GovernanceRuntime): void {
+  const planning = runtime.planning;
+  const description = (plan: PlanState) =>
+    `Plan mode active. Write the plan to ${plan.path}. Source edits and shell are blocked.${plan.task ? `\nTask: ${plan.task}` : ''}`;
+  runtime.pi.registerCommand('plan', {
+    description: 'Enter Plan mode (source edits and shell blocked); optionally provide a task',
+    handler: async (args, ctx) => {
+      if (!runtime.ready || !ctx.isIdle()) throw Error('Wait for the current operation to finish before entering plan mode');
+      const task = args.trim();
+      const plan = await planning.enter(ctx, task || undefined);
+      ctx.ui.notify(description(plan), 'info');
+      if (task) runtime.pi.sendUserMessage(task);
+    },
+  });
+  runtime.register(
+    object({ task: Type.Optional(Type.String({ minLength: 1 })) }),
+    'EnterPlanMode',
+    'Enter Plan mode. Reads are allowed; source edits and shell are blocked. Only the designated plan file may be edited.',
+    true,
+    async (input, ctx) => {
+      const plan = await planning.enter(ctx, input.task);
+      planning.phase = 'Researching';
+      return textResult(description(plan), { plan });
     },
   );
 
   runtime.register(
     object({}),
     'ExitPlanMode',
-    'Present the current plan for explicit approval through the user UI. Approval is bound to the plan SHA-256; denial keeps plan mode active.',
+    'Present the current plan for explicit UI approval. Only acceptance of the reviewed revision restores permissions.',
     true,
-    async (_input, ctx, signal) => {
-      const plan = runtime.state.plan;
-      if (runtime.state.mode !== 'plan' || !plan) throw new Error('Enter plan mode first');
-      const text = await optionalText(plan.path);
-      if (!text?.trim()) throw new Error('Write a non-empty plan before requesting approval');
-      const revision = hash(text);
-      const approved = await runtime.approvals.request(
-        ctx,
-        `Approve plan ${revision.slice(0, 12)}?`,
-        `${plan.path}\n\n${text}`,
-        signal,
-      );
-      const current = await optionalText(plan.path);
-      if (current === undefined || hash(current) !== revision) {
-        throw new Error('Plan changed during approval; review the revised plan');
-      }
-      plan.status = approved ? 'approved' : 'rejected';
-      if (approved) {
-        plan.approvedHash = revision;
-        runtime.state.mode = plan.previousMode;
-      }
-      runtime.persist();
-      return textResult(
-        approved
-          ? `Approved plan ${revision}. Mode restored to ${runtime.state.mode}.`
-          : 'Plan was not approved. Remain in plan mode.',
-        { approved, revision },
-      );
-    },
+    async (_input, ctx, signal) => planning.requestReview(ctx, signal),
   );
 
   runtime.register(
@@ -85,24 +254,36 @@ export function registerPlanning(runtime: GovernanceRuntime): void {
     async (input, ctx, signal) => {
       if (!ctx.hasUI) throw new Error('AskUserQuestion requires a connected TUI or RPC UI');
       const answers: Record<string, string> = {};
-      for (const question of input.questions) {
-        const other = '[Enter a custom answer]';
-        const selected = await ctx.ui.select(
-          question.question,
-          [...question.options.map((o: any) => `${o.label}: ${o.description}`), other],
-          { signal },
-        );
-        if (!selected) throw new Error('Question cancelled');
-        const answer = selected === other ? await ctx.ui.input(question.question, '', { signal }) : selected;
-        if (answer === undefined) throw new Error('Question cancelled');
-        answers[question.question] = answer;
+      const epoch = planning.generation;
+      planning.phase = 'Waiting for input';
+      runtime.status(ctx);
+      try {
+        for (const question of input.questions) {
+          const other = '[Enter a custom answer]';
+          const selected = await ctx.ui.select(
+            question.question,
+            [...question.options.map((o: any) => `${o.label}: ${o.description}`), other],
+            { signal },
+          );
+          if (!selected) throw new Error('Question cancelled');
+          const answer = selected === other ? await ctx.ui.input(question.question, '', { signal }) : selected;
+          if (answer === undefined) throw new Error('Question cancelled');
+          answers[question.question] = answer;
+        }
+        return textResult(humanReadable({ answers }), { answers });
+      } finally {
+        if (epoch === planning.generation) {
+          planning.phase = 'Researching';
+          runtime.status(ctx);
+        }
       }
-      return textResult(humanReadable({ answers }), { answers });
     },
   );
 
-  runtime.pi.on('before_agent_start', () => {
+  runtime.pi.on('before_agent_start', (_e, ctx) => {
     if (!runtime.ready || runtime.state.mode !== 'plan') return;
+    planning.phase = 'Researching';
+    runtime.status(ctx);
     return {
       message: {
         customType: 'code-compat:plan',
@@ -112,25 +293,16 @@ export function registerPlanning(runtime: GovernanceRuntime): void {
     };
   });
 
-  runtime.pi.on('tool_call', async (e, ctx) => {
-    if (runtime.state.mode !== 'plan' || runtime.tools.has(e.toolName)) return;
-    if (['read', 'Read', 'grep', 'Grep', 'find', 'Glob', 'ls', 'TaskGet', 'TaskList', 'TaskOutput'].includes(e.toolName)) {
-      return;
-    }
-    const input = e.input as any;
-    const rawPath = input.file_path ?? input.path;
-    if (['write', 'Write', 'edit', 'Edit'].includes(e.toolName) && typeof rawPath === 'string') {
-      if ((await canonical(resolve(ctx.cwd, rawPath))) === runtime.state.plan?.path) return;
-    }
-    return {
-      block: true,
-      reason: 'Plan mode restricts mutations to the designated plan file. Approve the plan with ExitPlanMode.',
-    };
+  runtime.pi.on('turn_end', () => { planning.handoffPending = false; });
+  runtime.pi.on('agent_settled', (_e, ctx) => {
+    planning.handoffPending = false;
+    planning.phase = 'Waiting for input';
+    runtime.status(ctx);
   });
 
   runtime.pi.on('user_bash', () =>
-    runtime.state.mode === 'plan'
-      ? { result: { output: 'Shell is blocked during planning.', exitCode: 1, cancelled: false, truncated: false } }
+    (planning.restricted || !runtime.ready)
+      ? { result: { output: 'Shell is blocked during planning or while permissions are unavailable.', exitCode: 1, cancelled: false, truncated: false } }
       : undefined,
   );
 }

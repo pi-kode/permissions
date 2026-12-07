@@ -4,7 +4,7 @@ import { dirname, join, resolve } from 'node:path';
 import { GovernanceRuntime } from '../runtime/governance.ts';
 import { modes } from '../runtime/config.ts';
 import { atomicWrite, canonical, hash, humanReadable, optionalText } from '../runtime/utils.ts';
-import { decide, shellWords, withoutRedundantCd } from '../extensions/policy.ts';
+import { decide, isPlanWrite, mayMutate, shellWords, withoutRedundantCd } from '../extensions/policy.ts';
 import { registerStopHook } from '../extensions/hooks.ts';
 import { registerPlanning } from '../extensions/planning.ts';
 import { registerAgents } from '../extensions/agents.ts';
@@ -46,11 +46,13 @@ export function installGovernance(pi: ExtensionAPI, createSession = createAgentS
   });
   pi.on('session_tree', async (_e, ctx) => {
     restoreSessionGrants(ctx);
-    await r.start(ctx);
+    await r.start(ctx, true);
   });
   pi.on('session_shutdown', async (e, ctx) => {
-    if (r.ready) await r.hooks.run('SessionEnd', {}, r.config, ctx.cwd);
+    const ready = r.ready;
     r.ready = false;
+    r.planning.invalidate();
+    if (ready) await r.runHook('SessionEnd', {}, ctx);
     if (e.reason === 'reload' || e.reason === 'quit') unsubscribe();
   });
 
@@ -61,8 +63,9 @@ export function installGovernance(pi: ExtensionAPI, createSession = createAgentS
     'Safe — allow workspace reads and workflow operations',
     'Ask Everything — approve every tool call',
     'Full Access — allow all operations except explicit deny rules',
+    'Plan — source edits and shell blocked',
   ];
-  const selectableModes = ['safe', 'ask', 'fullAccess'] as const;
+  const selectableModes = ['safe', 'ask', 'fullAccess', 'plan'] as const;
 
   const wildcards = (aliased: string, input: any, target?: string, cwd = ''): string[] => {
     const out: string[] = [];
@@ -105,35 +108,47 @@ export function installGovernance(pi: ExtensionAPI, createSession = createAgentS
 
   pi.registerCommand('permissions', {
     description:
-      'Select Safe, Ask Everything, or Full Access; /permissions mode safe|ask|fullAccess; /permissions allow|ask|deny Tool',
+      'Select Safe, Ask Everything, Full Access, or Plan; /permissions mode safe|ask|fullAccess|plan; /permissions allow|ask|deny Tool',
     handler: async (args, ctx) => {
       let [operation, ...rest] = args.trim().split(/\s+/);
       let value = rest.join(' ');
+      const epoch = r.planning.generation;
       if (!operation || (operation === 'mode' && !value)) {
         if (r.state.mode === 'plan') throw Error('ExitPlanMode approval is required');
         if (!ctx.hasUI) throw Error('Use /permissions mode safe, ask or fullAccess');
         const selected = await ctx.ui.select('Permission mode', choices);
-        if (!selected) return;
+        if (!selected || epoch !== r.planning.generation) return;
         operation = 'mode';
         value = selectableModes[choices.indexOf(selected)];
       }
       if (operation === 'mode') {
-        if (!modes.includes(value as any) || value === 'plan') {
-          throw Error('Use safe, ask or fullAccess (legacy modes: acceptEdits, dontAsk, bypassPermissions); enter planning with EnterPlanMode');
+        if (!modes.includes(value as any)) {
+          throw Error('Use safe, ask or fullAccess, or enter planning with /plan (legacy modes: acceptEdits, dontAsk, bypassPermissions)');
         }
-        if (r.state.mode === 'plan') throw Error('ExitPlanMode approval is required');
-        r.state.mode = value as any;
-        grants.clear();
-        r.persist();
+        if (!r.ready || r.planning.entering) throw Error('Permission transition in progress');
+        if (value === 'plan') {
+          if (!ctx.isIdle()) throw Error('Wait for the current operation to finish before entering plan mode');
+          await r.planning.enter(ctx);
+        } else {
+          if (r.state.mode === 'plan') throw Error('ExitPlanMode approval is required');
+          r.persist({ ...r.state, mode: value as any });
+          grants.clear();
+        }
         r.status(ctx);
       } else if (['allow', 'ask', 'deny'].includes(operation)) {
+        if (!r.ready || r.planning.restricted) throw Error('Project permission files cannot be changed during planning');
         if (!/^[A-Za-z][\w]*(?:\(.*\))?$/.test(value)) throw Error('Invalid tool rule');
         if (!ctx.isProjectTrusted()) throw Error('Trust project configuration before writing project policy');
         const file = join(ctx.cwd, '.pi/settings.local.json');
-        const data = JSON.parse((await optionalText(file)) ?? '{}');
-        data.permissions ??= {};
-        data.permissions[operation] = [...new Set([...(data.permissions[operation] ?? []), value])];
-        await atomicWrite(file, JSON.stringify(data, null, 2) + '\n');
+        r.planning.effects++;
+        try {
+          const data = JSON.parse((await optionalText(file)) ?? '{}');
+          data.permissions ??= {};
+          data.permissions[operation] = [...new Set([...(data.permissions[operation] ?? []), value])];
+          await atomicWrite(file, JSON.stringify(data, null, 2) + '\n');
+        } finally {
+          r.planning.effects--;
+        }
         r.message(`Saved ${operation} rule to ${file}`);
       }
       await r.reload(ctx);
@@ -149,23 +164,16 @@ export function installGovernance(pi: ExtensionAPI, createSession = createAgentS
   });
 
   pi.on('tool_call', async (e, ctx) => {
-    if (r.tools.has(e.toolName)) return;
-    if (!r.ready) return { block: true, reason: 'Permission runtime unavailable' };
+    if (!r.ready || r.planning.entering) return { block: true, reason: 'Permission runtime unavailable or transitioning' };
+    if (r.planning.handoffPending) return { block: true, reason: 'Wait for the next turn to use the approved plan' };
+    const registered = r.tools.has(e.toolName);
+    if (registered && r.state.mode !== 'plan') return;
+    const state = r.state;
+    const epoch = r.planning.generation;
+    const unchanged = () => r.ready && !r.planning.entering && !r.planning.handoffPending &&
+      state === r.state && epoch === r.planning.generation;
     await r.reload(ctx);
-
-    const hookResult = await r.hooks.run(
-      'PreToolUse',
-      { tool_name: e.toolName, tool_input: e.input, tool_use_id: e.toolCallId },
-      r.config,
-      ctx.cwd,
-      ctx.signal,
-    );
-    if (hookResult.deny || hookResult.updatedInput) {
-      return {
-        block: true,
-        reason: hookResult.deny ?? 'Tool hook rewrites are not supported on native tools.',
-      };
-    }
+    if (!unchanged()) return { block: true, reason: 'Permission state changed; retry' };
 
     const aliases: Record<string, string> = {
       read: 'Read',
@@ -177,16 +185,27 @@ export function installGovernance(pi: ExtensionAPI, createSession = createAgentS
       ls: 'Glob',
     };
     const input = { ...e.input } as any;
-    if (input.path && ['read', 'write', 'edit'].includes(e.toolName)) input.file_path = input.path;
+    if (['read', 'write', 'edit'].includes(e.toolName)) input.file_path = input.path;
     const aliased = aliases[e.toolName] ?? e.toolName;
+    if (state.mode !== 'plan') {
+      const hookResult = await r.runHook('PreToolUse', { tool_name: e.toolName, tool_input: e.input, tool_use_id: e.toolCallId }, ctx);
+      if (hookResult.deny || hookResult.updatedInput) {
+        return { block: true, reason: hookResult.deny ?? 'Tool hook rewrites are not supported on native tools.' };
+      }
+      if (!unchanged()) return { block: true, reason: 'Permission state changed; retry' };
+    }
+
     const effective = {
       ...r.config,
       permissions: { ...r.config.permissions, allow: [...r.config.permissions.allow, ...sessionRules] },
     };
-    const decision = await decide(aliased, input, r.state.mode, effective, ctx.cwd, r.state.plan?.path);
-    if (decision.action === 'deny') return { block: true, reason: decision.reason };
-
     const fingerprint = JSON.stringify(r.config.permissions);
+    const decision = await decide(aliased, input, state.mode, effective, ctx.cwd, state.plan?.path, e.toolName);
+    if (decision.action === 'deny') return { block: true, reason: decision.reason };
+    const draftWrite = state.mode === 'plan' && isPlanWrite(aliased);
+    if (!unchanged() || (draftWrite && r.planning.reviewing)) {
+      return { block: true, reason: 'Permission state changed or plan review is open; retry' };
+    }
     const inputHash = hash(JSON.stringify(e.input));
     const path = input.file_path ?? input.path;
     const target = typeof path === 'string' ? await canonical(resolve(ctx.cwd, path)) : undefined;
@@ -206,10 +225,10 @@ export function installGovernance(pi: ExtensionAPI, createSession = createAgentS
         ['Allow once', ...sessionOptions, 'Deny'],
         { signal: ctx.signal },
       );
-      if (!answer || answer === 'Deny') return { block: true, reason: 'Permission denied' };
+      if (!answer || !['Allow once', ...sessionOptions].includes(answer)) return { block: true, reason: 'Permission denied' };
       await r.reload(ctx);
       if (
-        key !== hash(JSON.stringify([e.toolName, inputHash, target, fingerprint, r.state.mode])) ||
+        !unchanged() ||
         fingerprint !== JSON.stringify(r.config.permissions) ||
         inputHash !== hash(JSON.stringify(e.input)) ||
         (typeof path === 'string' && target !== (await canonical(resolve(ctx.cwd, path))))
@@ -227,16 +246,26 @@ export function installGovernance(pi: ExtensionAPI, createSession = createAgentS
         }
       }
     }
+    if (draftWrite) {
+      const checked = await decide(aliased, input, state.mode, effective, ctx.cwd, state.plan?.path, e.toolName);
+      if (checked.action === 'deny') return { block: true, reason: checked.reason };
+    }
+    if (!unchanged() || fingerprint !== JSON.stringify(r.config.permissions) ||
+        (draftWrite && (r.planning.reviewing || r.planning.inFlight.size))) {
+      return { block: true, reason: 'Permission state changed or another plan operation is active; retry' };
+    }
+    if (e.toolCallId && (draftWrite || (!registered && state.mode !== 'plan' && mayMutate(aliased)))) {
+      r.planning.inFlight.add(e.toolCallId);
+    }
   });
 
+  pi.on('tool_execution_end', e => { r.planning.inFlight.delete(e.toolCallId); });
   pi.on('tool_result', async (e, ctx) => {
-    if (r.tools.has(e.toolName)) return;
-    const result = await r.hooks.run(
+    if (!r.ready || r.tools.has(e.toolName)) return;
+    const result = await r.runHook(
       e.isError ? 'PostToolUseFailure' : 'PostToolUse',
       { tool_name: e.toolName, tool_input: e.input, tool_response: e.content },
-      r.config,
-      ctx.cwd,
-      ctx.signal,
+      ctx,
     );
     if (result.context.length) {
       return { content: [...e.content, ...result.context.map(text => ({ type: 'text' as const, text }))] };
@@ -244,8 +273,10 @@ export function installGovernance(pi: ExtensionAPI, createSession = createAgentS
   });
 
   pi.on('input', async (e, ctx) => {
+    if (!r.ready) return;
     await r.reload(ctx);
-    const outcome = await r.hooks.run('UserPromptSubmit', { prompt: e.text }, r.config, ctx.cwd, ctx.signal);
+    if (!r.ready) return;
+    const outcome = await r.runHook('UserPromptSubmit', { prompt: e.text }, ctx);
     if (outcome.deny) {
       r.message(outcome.deny);
       return { action: 'handled' as const };

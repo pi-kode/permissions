@@ -2,6 +2,12 @@
 
 Standalone `pi` governance extension providing tool permissions, planning mode, lifecycle hooks, and policy-enforced subagents.
 
+## What's new in 0.2.0
+
+- Start Plan mode with `/plan [task]`, from the permission picker, or by setting it as the default mode. Drafts are restored on restart and kept separate when branching.
+- Review the full draft before leaving Plan mode. You can give feedback or edit the draft without approving it; only approval of the unchanged revision restores the previous permission mode.
+- Plan mode also blocks executable hooks, project permission changes, and general-purpose subagents.
+
 ## Capabilities
 
 ### 1. Permissions and policy rules
@@ -15,10 +21,11 @@ Run `/permissions` or `/permissions mode` to open the mode picker, or switch dir
 - **Safe** (`safe`, default): automatically allows workspace reads (`Read`, `Glob`, `Grep`, `TaskGet`, `TaskList`, `TaskOutput` within the workspace), read-only subagents (`Explore`, `Plan`), and workflow tools. File mutations, shell commands, and other operations require approval unless matched by an `allow` rule.
 - **Ask Everything** (`ask`): requires approval before every tool call, including reads and calls covered by `allow` rules. Session approvals are not reused. Explicit `deny` rules still block.
 - **Full Access** (`fullAccess`): allows operations without approval, including those covered by `ask` rules. Explicit `deny` rules still apply. Full Access does not grant operating-system privileges or bypass external sandboxes.
+- **Plan** (`plan`): blocks source edits and shell while the agent researches and drafts a plan. Leaving requires explicit approval of the reviewed revision.
 
 Legacy modes (`acceptEdits`, `dontAsk`, `bypassPermissions`) remain supported; legacy `default` session state is normalized to `safe` on restore. Mode selection is persisted per session branch.
 
-Use `/permissions status` (or any `/permissions` command) to inspect the active mode, loaded rules, session approval count, and session wildcard rules.
+Use `/permissions status` to inspect the active mode, loaded rules, session approval count, and session wildcard rules. While in Plan mode, use `ExitPlanMode` to request review instead of opening the mode picker.
 
 #### Interactive approvals and session grants
 
@@ -40,13 +47,16 @@ Rules are evaluated in order: `deny`, then `ask`, then `allow`.
 - **Tool rules**: `Bash`, `Edit`, `Write`, `Read`, `Glob`, `Grep`, `NotebookEdit`, `Agent`, etc.
 - **Path globs**: e.g. `Edit(src/**)` or `Read(/path/to/file)`. Both lexical and canonical (symlink-resolved) paths are checked.
 - **Shell rules**: exact commands (`Bash(npm test)`) or safe command prefixes (`Bash(npm test:*)`). Shell prefix parsing rejects compound operators (`;`, `&&`, `||`, `|`), redirections, expansions (`$`, backticks), and newlines, and normalizes redundant `cd <cwd> && ...` prefixes.
-- **Tool aliases**: native `pi` tools (`read`, `write`, `edit`, `bash`, `grep`, `find`, `ls`) map to `Read`, `Write`, `Edit`, `Bash`, `Grep`, `Glob`. `TaskRun` shares `Bash` policy, `AgentBatch` shares `Agent` policy, and `NotebookEdit` shares `Edit` policy.
+- **Tool aliases**: native `pi` tools (`read`, `write`, `edit`, `bash`, `grep`, `find`, `ls`) map to `Read`, `Write`, `Edit`, `Bash`, `Grep`, `Glob`. Rules can match either the dispatched name or its alias (for example, `edit(src/**)` or `Edit(src/**)`). `TaskRun` shares `Bash` policy, `AgentBatch` shares `Agent` policy, and `NotebookEdit` shares `Edit` policy.
 
 ### 2. Planning mode and user clarification
 
-- **`EnterPlanMode`**: switches the session to read-only `plan` mode, remembers the previous mode, and designates a session-scoped plan file (`plan.md`). While in `plan` mode, source edits, shell tools, and `user_bash` are blocked; only workspace reads, read-only subagents, workflow tools, and edits to the designated plan file are allowed. Mode cannot be changed via `/permissions mode` until exited through `ExitPlanMode`.
-- **`ExitPlanMode`**: displays the plan content and SHA-256 hash prefix for explicit UI approval. Verifies the plan file did not change during approval and restores the previous permission mode only if approved.
-- **`AskUserQuestion`**: asks 1–4 structured single-select questions (each with 2–4 options plus a custom free-text option) via TUI/RPC UI. Fails explicitly in unattended/non-UI sessions.
+Enter with **`/plan [task]`**, the `/permissions` mode picker, or **`EnterPlanMode`**. `/plan` without a task waits for input. Set `permissions.defaultMode` to `plan` to start new sessions in Plan mode with Safe as the return mode.
+
+- The extension shows the draft path and planning status near the composer. Each new plan gets its own private draft. Navigating to a branch with an inherited draft copies it before that branch can edit; restarting on the same branch restores the draft without restoring its outstanding review.
+- Plan mode allows permission-checked reads, read-only subagents, workflow metadata tools, and `Write` or `Edit` on the exact draft path shown in the UI. It blocks other writes, unknown tools, shell (including `!` and background launches), executable lifecycle hooks, and changes to project permission rules. Entry is refused while tracked mutating tools, hooks, or background jobs are active. This is a tool policy, not an OS sandbox; it cannot stop external processes.
+- **`ExitPlanMode`** shows the full revision and names the permission mode that approval restores. In the terminal, scroll with arrow or page keys, move focus with Tab, and dismiss with Esc. RPC clients can use the standard selection and editing dialogs. **Keep planning** accepts optional feedback; **Edit plan** saves changes for a fresh review. Neither action approves. Only accepting the current, unchanged revision leaves Plan mode. The agent receives a snapshot of the approved text and can act on it on the next turn. Approval grants no additional tool permissions beyond the named return mode.
+- **`AskUserQuestion`** asks 1–4 structured single-select questions (each with 2–4 options plus a custom free-text option) via TUI/RPC UI. Fails explicitly in unattended/non-UI sessions.
 
 ### 3. Lifecycle hooks
 
@@ -65,7 +75,7 @@ Hooks receive a JSON payload on stdin and `CLAUDE_PROJECT_DIR` in their environm
 ### 4. Subagents
 
 - **`Agent`**: launches an isolated child `pi` session with role `Explore`, `Plan`, or `general-purpose`, inheriting the parent model, thinking level, and permission policy.
-  - `Explore` and `Plan` (and any subagent while in `plan` mode) receive read-only tools (`read`, `grep`, `find`, `ls`).
+  - `Explore` and `Plan` receive read-only tools (`read`, `grep`, `find`, `ls`). Only these roles can be launched in Plan mode.
   - `general-purpose` (outside `plan` mode) receives `read`, `grep`, `find`, `ls`, `bash`, `edit`, `write`.
   - Recursive delegation is disabled. Child tool calls are evaluated against the parent policy, and approvals route through the parent UI.
   - Supports `resume` by saved agent UUID (keeping the original role), `max_turns` (default 20, max 100), and `timeout` (default 600s, max 3600s).

@@ -11,6 +11,7 @@ export async function harness(install: (pi: ExtensionAPI) => void) {
   const listeners = new Map<string, any[]>();
   const entries: any[] = [];
   const answers: any[] = [];
+  const prompts: string[] = [];
   const pi: any = {
     events: {
       emit: (name: string, data: any) => {
@@ -28,8 +29,9 @@ export async function harness(install: (pi: ExtensionAPI) => void) {
     registerTool: (tool: any) => tools.set(tool.name, tool),
     registerCommand: (name: string, value: any) => commands.set(name, value),
     appendEntry: (customType: string, data: any) =>
-      entries.push({ type: 'custom', customType, data: structuredClone(data) }),
+      entries.push({ type: 'custom', id: String(entries.length + 1), customType, data: structuredClone(data) }),
     sendMessage: () => {},
+    sendUserMessage: (prompt: string) => prompts.push(prompt),
     getActiveTools: () => ['read', 'bash'],
     getAllTools: () => [],
   };
@@ -43,19 +45,17 @@ export async function harness(install: (pi: ExtensionAPI) => void) {
     mode: 'tui',
     isProjectTrusted: () => true,
     getSystemPrompt: () => 'Test assistant',
-    sessionManager: { getBranch: () => entries, getSessionId: () => 'test' },
+    isIdle: () => true,
+    sessionManager: { getBranch: () => entries, getLeafId: () => entries.at(-1)?.id ?? null, getSessionId: () => 'test' },
     ui: { select: async () => answers.shift() ?? 'Allow once', setStatus: () => {}, notify: () => {} },
   };
   runtime.store = join(root, '.runtime');
   runtime.cwd = root;
   runtime.ready = true;
   runtime.reload = async () => {
-    runtime.config = { permissions: { allow: [], deny: [], ask: [] }, hooks: {}, provenance: {}, diagnostics: [] };
+    runtime.store = join(root, '.runtime');
   };
   await runtime.reload();
-  runtime.start = async () => {
-    runtime.ready = true;
-  };
   return {
     root,
     tools,
@@ -65,6 +65,7 @@ export async function harness(install: (pi: ExtensionAPI) => void) {
     entries,
     handlers,
     answers,
+    prompts,
     pi,
     call: (name: string, input: any, signal?: AbortSignal) => tools.get(name).execute('call', input, signal, undefined, ctx),
     async emit(name: string, event: any = {}) {

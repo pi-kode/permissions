@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, readFile, rename, rm, writeFile, realpath, stat } from 'node:fs/promises';
+import { lstat, mkdir, readFile, rename, rm, writeFile, realpath, stat } from 'node:fs/promises';
 import { dirname, resolve, relative, isAbsolute, sep } from 'node:path';
 
 export const hash = (value: string | Buffer) => createHash('sha256').update(value).digest('hex');
@@ -17,6 +17,24 @@ export async function canonical(file: string): Promise<string> {
     const parent = dirname(file);
     if (parent === file) return file;
     return resolve(await canonical(parent), relative(parent, file));
+  }
+}
+
+export async function safePlanFile(path: string): Promise<boolean> {
+  const parent = dirname(path);
+  try {
+    if ((await realpath(parent)) !== parent) return false;
+  } catch (error: any) {
+    if (error.code === 'ENOENT') return false;
+    throw error;
+  }
+  // Unlike canonical(), lstat detects a dangling symlink at the draft path.
+  try {
+    const info = await lstat(path);
+    return info.isFile() && info.nlink === 1;
+  } catch (error: any) {
+    if (error.code === 'ENOENT') return true;
+    throw error;
   }
 }
 

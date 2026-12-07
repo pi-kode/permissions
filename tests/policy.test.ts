@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { mkdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { decide, shellWords, withoutRedundantCd } from '../lib/src/extensions/policy.ts';
 import install from '../lib/src/features/permissions.ts';
@@ -146,4 +147,308 @@ test('permissions load from and save to .pi directory instead of .claude', async
   const loaded = await loadConfig(h.root, true, home);
   assert.equal(loaded.permissions.defaultMode, 'ask');
   assert.deepEqual(loaded.permissions.allow, ['Bash(ls:*)']);
+});
+
+const sourceEdit = { toolName: 'write', input: { path: 'source.ts', content: 'changed' } };
+const acceptSafe = 'Approve and continue in Safe';
+
+async function draft(h: Awaited<ReturnType<typeof harness>>, body = '## Objective\nVerify the project') {
+  const result = await h.call('EnterPlanMode', {});
+  const { path, planId } = result.details.plan;
+  await writeFile(path, body);
+  return { path, planId, body };
+}
+
+function pendingReview(h: Awaited<ReturnType<typeof harness>>) {
+  let open!: () => void;
+  let respond!: (answer?: string) => void;
+  const opened = new Promise<void>(resolve => { open = resolve; });
+  const answer = new Promise<string | undefined>(resolve => { respond = resolve; });
+  h.ctx.ui.select = () => { open(); return answer; };
+  const result = h.call('ExitPlanMode', {});
+  return { opened, respond, result };
+}
+
+test('command, tool and configured startup share entry; re-entry keeps the draft but a new task gets a new one', async t => {
+  const h = await harness(install);
+  t.after(() => h.close());
+  h.runtime.config.permissions.defaultMode = 'plan';
+  await h.emit('session_start');
+  const first = h.runtime.state.plan;
+  assert.equal(first.previousMode, 'safe');
+  assert.ok(first.planId);
+  assert.equal(h.runtime.state.mode, 'plan');
+  await h.commands.get('plan').handler('', h.ctx);
+  assert.deepEqual(h.prompts, []);
+  assert.deepEqual((await h.call('EnterPlanMode', {})).details.plan, first);
+  await assert.rejects(h.call('ExitPlanMode', {}), /non-empty plan/);
+  await writeFile(first.path, 'First plan');
+  h.answers.push(acceptSafe);
+  await h.call('ExitPlanMode', {});
+  await h.commands.get('plan').handler('  Investigate two files  ', h.ctx);
+  assert.deepEqual(h.prompts, ['Investigate two files']);
+  assert.equal(h.runtime.state.plan.task, 'Investigate two files');
+  assert.notEqual(h.runtime.state.plan.path, first.path);
+  assert.notEqual(h.runtime.state.plan.planId, first.planId);
+  await assert.rejects(readFile(h.runtime.state.plan.path), { code: 'ENOENT' });
+  await assert.rejects(h.commands.get('permissions').handler('mode fullAccess', h.ctx), /ExitPlanMode/);
+});
+
+test('the mode picker enters planning without sending a prompt', async t => {
+  const h = await harness(install);
+  t.after(() => h.close());
+  h.answers.push('Plan — source edits and shell blocked');
+  await h.commands.get('permissions').handler('', h.ctx);
+  assert.ok(h.runtime.state.plan.planId);
+  assert.equal(h.runtime.state.mode, 'plan');
+  assert.deepEqual(h.prompts, []);
+});
+
+test('legacy drafts migrate and tree navigation isolates inherited draft writes', async t => {
+  const h = await harness(install);
+  t.after(() => h.close());
+  const legacy = join(h.runtime.store, 'plans', 'plan.md');
+  await mkdir(join(h.runtime.store, 'plans'), { recursive: true });
+  await writeFile(legacy, 'legacy draft');
+  h.pi.appendEntry('code-compat:state', {
+    version: 1, mode: 'plan', plan: { path: await realpath(legacy), status: 'rejected', previousMode: 'safe' },
+  });
+  await h.emit('session_start');
+  const original = h.runtime.state.plan;
+  assert.equal(original.status, 'draft');
+  assert.notEqual(original.path, legacy);
+  assert.equal(await readFile(original.path, 'utf8'), 'legacy draft');
+  await h.emit('session_tree');
+  const branch = h.runtime.state.plan;
+  assert.equal(branch.planId, original.planId);
+  assert.notEqual(branch.path, original.path);
+  assert.equal(await readFile(branch.path, 'utf8'), 'legacy draft');
+  await writeFile(branch.path, 'new branch draft');
+  assert.equal(await readFile(original.path, 'utf8'), 'legacy draft');
+  assert.equal((await h.emit('tool_call', { toolName: 'Write', input: { file_path: original.path } }))[0].block, true);
+  await h.emit('session_start');
+  assert.equal(h.runtime.state.plan.path, branch.path);
+  assert.equal(h.runtime.state.mode, 'plan');
+});
+
+test('dispatch allows only draft writes, approved read roles and workflow, and skips executable hooks', async t => {
+  const h = await harness(install);
+  t.after(() => h.close());
+  const { path } = await draft(h);
+  h.runtime.config.permissions.allow = ['Write', 'Edit', 'Bash', 'TaskRun', 'Agent', 'Mystery'];
+  h.runtime.config.permissions.deny = ['Read(secret.md)', 'grep(secret.md)'];
+  const assertCall = async (toolName: string, input: object, blocked: boolean) =>
+    assert.equal(!!(await h.emit('tool_call', { toolName, input }))[0]?.block, blocked, toolName);
+  h.runtime.hooks.run = () => { throw Error('Hooks must not launch during planning'); };
+  for (const [tool, input] of [
+    ['write', { path }], ['edit', { path }], ['Write', { file_path: path }], ['Edit', { file_path: path }],
+    ['read', { path }], ['Read', { file_path: path }], ['TaskCreate', {}],
+    ['Agent', { subagent_type: 'Explore' }], ['AgentBatch', { agents: [{ subagent_type: 'Plan' }] }],
+  ] as const) await assertCall(tool, input, false);
+  const alias = join(h.root, 'alias.md');
+  await symlink(path, alias);
+  for (const [tool, input] of [
+    ['write', sourceEdit.input], ['Write', { file_path: alias }], ['Write', { file_path: 'source.ts' }],
+    ['write', { file_path: path, path: 'source.ts' }], ['Read', { file_path: 'secret.md' }],
+    ['read', { path: 'secret.md' }], ['grep', { path: 'secret.md' }], ['bash', { command: 'ls' }],
+    ['TaskRun', { command: 'ls' }], ['Mystery', {}], ['Agent', { subagent_type: 'general-purpose' }],
+    ['AgentBatch', { agents: [{ subagent_type: 'Plan' }, { subagent_type: 'general-purpose' }] }],
+  ] as const) await assertCall(tool, input, true);
+  await assert.rejects(h.call('Agent', { subagent_type: 'general-purpose', prompt: 'make edits' }), /Plan mode permits only/);
+  assert.equal((await h.emit('user_bash'))[0].result.exitCode, 1);
+  await h.emit('input', { text: 'keep investigating' });
+  await h.emit('tool_result', { toolName: 'Read' });
+  await h.emit('agent_before_settle');
+  await rm(path);
+  await symlink(join(h.root, 'missing-source.ts'), path);
+  await assertCall('write', { path }, true);
+  await assertCall('Write', { file_path: path }, true);
+  await assert.rejects(h.call('ExitPlanMode', {}), /private regular file/);
+});
+
+test('entry and review wait for in-flight writes and entry rejects running background jobs', async t => {
+  const h = await harness(install);
+  t.after(() => h.close());
+  h.runtime.config.permissions.allow = ['Write'];
+  assert.equal((await h.emit('tool_call', { ...sourceEdit, toolCallId: 'source' }))[0], undefined);
+  await assert.rejects(h.call('EnterPlanMode', {}), /active tools/);
+  await h.emit('tool_execution_end', { toolCallId: 'source' });
+  const jobs = join(h.runtime.store, 'jobs');
+  await mkdir(jobs, { recursive: true });
+  const job = join(jobs, `${randomUUID()}.json`);
+  await writeFile(job, JSON.stringify({ status: 'running' }));
+  await assert.rejects(h.call('EnterPlanMode', {}), /background job/);
+  assert.equal(h.runtime.state.mode, 'safe');
+  await writeFile(job, JSON.stringify({ status: 'completed' }));
+  const { path } = await draft(h);
+  const edit = { toolName: 'Edit', toolCallId: 'draft', input: { file_path: path } };
+  assert.equal((await h.emit('tool_call', edit))[0], undefined);
+  await assert.rejects(h.call('ExitPlanMode', {}), /plan writes to finish/);
+  await h.emit('tool_execution_end', { toolCallId: 'draft' });
+  const pending = pendingReview(h);
+  await pending.opened;
+  assert.equal((await h.emit('tool_call', edit))[0].block, true);
+  assert.equal((await h.emit('tool_call', sourceEdit))[0].block, true);
+  await assert.rejects(h.call('ExitPlanMode', {}), /already open/);
+  pending.respond();
+  assert.equal((await pending.result).details.approved, false);
+  assert.equal((await h.emit('tool_call', sourceEdit))[0].block, true);
+});
+
+test('feedback and editor changes require fresh approval; Safe resumes with the reviewed snapshot', async t => {
+  const h = await harness(install);
+  t.after(() => h.close());
+  await h.commands.get('plan').handler('Inspect two files', h.ctx);
+  const path = h.runtime.state.plan.path;
+  for (const file of ['one.ts', 'two.ts']) {
+    assert.equal((await h.emit('tool_call', { toolName: 'read', input: { path: file } }))[0], undefined);
+  }
+  await writeFile(path, 'Initial proposal');
+  h.ctx.ui.input = async () => 'Please add verification';
+  h.answers.push('Keep planning');
+  assert.equal((await h.call('ExitPlanMode', {})).details.feedback, 'Please add verification');
+  assert.equal((await h.emit('tool_call', sourceEdit))[0].block, true);
+  const body = 'Updated proposal\nRun tests';
+  h.ctx.ui.editor = async (_title: string, prefill: string) => {
+    assert.equal(prefill, 'Initial proposal');
+    return body;
+  };
+  h.answers.push('Edit plan');
+  assert.equal((await h.call('ExitPlanMode', {})).details.approved, false);
+  assert.equal((await h.emit('tool_call', sourceEdit))[0].block, true);
+  assert.equal(await readFile(path, 'utf8'), body);
+  h.ctx.ui.select = async (title: string, options: string[]) => {
+    assert.ok(title.includes(body));
+    assert.ok(title.includes('Edits and shell remain subject to your permission rules'));
+    assert.equal(options[0], 'Keep planning');
+    return acceptSafe;
+  };
+  const result = await h.call('ExitPlanMode', {});
+  assert.equal(result.details.approved, true);
+  assert.ok(result.content[0].text.endsWith(body));
+  const approved = h.runtime.state.plan.approvedRevision;
+  assert.equal(h.entries.at(-1).data.mode, 'safe');
+  assert.deepEqual(h.entries.at(-1).data.plan.approvedRevision, approved);
+  await writeFile(path, 'Unreviewed');
+  assert.equal(await readFile(approved.path, 'utf8'), body);
+  h.ctx.hasUI = false;
+  assert.equal((await h.emit('tool_call', sourceEdit))[0].block, true);
+  await assert.rejects(h.call('ExitPlanMode', {}), /Enter plan mode first/);
+});
+
+test('only a current explicit approval restores Full Access; failure to persist leaves Plan active', async t => {
+  const h = await harness(install);
+  t.after(() => h.close());
+  await h.commands.get('permissions').handler('mode fullAccess', h.ctx);
+  await draft(h);
+  h.ctx.ui.select = async (title: string, options: string[]) => {
+    assert.ok(title.includes('Full Access: Edits and shell can run without approval'));
+    assert.ok(options.includes('Approve and continue in Full Access'));
+    return 'Approve and continue in Full Access';
+  };
+  const append = h.pi.appendEntry;
+  h.pi.appendEntry = () => { throw Error('session store write failed'); };
+  await assert.rejects(h.call('ExitPlanMode', {}), /session store write failed/);
+  assert.equal(h.runtime.state.plan.status, 'draft');
+  assert.equal((await h.emit('tool_call', sourceEdit))[0].block, true);
+  h.pi.appendEntry = append;
+  h.ctx.isIdle = () => false;
+  assert.equal((await h.call('ExitPlanMode', {})).details.approved, true);
+  assert.equal(h.runtime.state.mode, 'fullAccess');
+  assert.match((await h.emit('tool_call', sourceEdit))[0].reason, /next turn/);
+  await h.emit('turn_end');
+  assert.equal((await h.emit('tool_call', sourceEdit))[0], undefined);
+});
+
+test('changed bytes, wrong review identities, absent UI and late responses cannot lift restrictions', async t => {
+  const h = await harness(install);
+  t.after(() => h.close());
+  const { path } = await draft(h);
+  const stale = pendingReview(h);
+  await stale.opened;
+  await writeFile(path, 'Changed while the prompt was open');
+  stale.respond(acceptSafe);
+  await assert.rejects(stale.result, /Plan changed; review the new version/);
+  assert.equal((await h.emit('tool_call', sourceEdit))[0].block, true);
+  const review = h.runtime.approvals.review;
+  h.runtime.approvals.review = async (_ctx: any, request: any) => ({ ...request, requestId: 'old', decision: 'accept' });
+  assert.equal((await h.call('ExitPlanMode', {})).details.approved, false);
+  assert.equal((await h.emit('tool_call', sourceEdit))[0].block, true);
+  h.runtime.approvals.review = review;
+  h.ctx.hasUI = false;
+  assert.match((await h.call('ExitPlanMode', {})).content[0].text, /approval required/);
+  assert.equal((await h.emit('tool_call', sourceEdit))[0].block, true);
+  h.ctx.hasUI = true;
+  const disconnected = pendingReview(h);
+  await disconnected.opened;
+  h.ctx.hasUI = false;
+  disconnected.respond(acceptSafe);
+  assert.equal((await disconnected.result).details.approved, false);
+  assert.equal((await h.emit('tool_call', sourceEdit))[0].block, true);
+  h.ctx.hasUI = true;
+  const restarted = pendingReview(h);
+  await restarted.opened;
+  await h.emit('session_start');
+  restarted.respond(acceptSafe);
+  assert.equal((await restarted.result).details.approved, false);
+  assert.equal((await h.emit('tool_call', sourceEdit))[0].block, true);
+  const switched = pendingReview(h);
+  await switched.opened;
+  await h.emit('session_tree');
+  switched.respond(acceptSafe);
+  assert.equal((await switched.result).details.approved, false);
+  assert.notEqual(h.runtime.state.plan.path, path);
+  assert.equal((await h.emit('tool_call', sourceEdit))[0].block, true);
+});
+
+test('aborting a review invalidates its editor reply without waiting for the editor', async t => {
+  const h = await harness(install);
+  t.after(() => h.close());
+  const { path, body } = await draft(h);
+  const controller = new AbortController();
+  let editorOpened!: () => void;
+  let finishEditor!: (value: string) => void;
+  const opened = new Promise<void>(resolve => { editorOpened = resolve; });
+  h.ctx.ui.editor = () => new Promise<string>(resolve => { finishEditor = resolve; editorOpened(); });
+  h.answers.push('Edit plan');
+  const review = h.call('ExitPlanMode', {}, controller.signal);
+  await opened;
+  controller.abort();
+  assert.equal((await review).details.approved, false);
+  finishEditor('Unaccepted editor response');
+  assert.equal(await readFile(path, 'utf8'), body);
+  assert.equal((await h.emit('tool_call', sourceEdit))[0].block, true);
+  h.answers.push(acceptSafe);
+  assert.equal((await h.call('ExitPlanMode', {})).details.approved, true);
+});
+
+test('terminal review scrolls a long plan with actions visible; Esc does not approve', async t => {
+  const h = await harness(install);
+  t.after(() => h.close());
+  await draft(h, Array.from({ length: 100 }, (_, i) => `Plan step ${i + 1}`).join('\n'));
+  h.ctx.ui.custom = async (factory: any) => new Promise(resolve => {
+    const matching: Record<string, string> = {
+      '\t': 'tui.input.tab', 'pgdown': 'tui.select.pageDown', '\r': 'tui.input.submit',
+    };
+    const panel = factory({ terminal: { rows: 24 }, requestRender() {} }, {}, {
+      matches: (data: string, key: string) => matching[data] === key,
+    }, resolve);
+    const initial = panel.render(80).join('\n');
+    assert.ok(initial.includes('› Keep planning'));
+    assert.ok(initial.includes('Plan step 1'));
+    assert.ok(!initial.includes('Plan step 100'));
+    for (let i = 0; i < 10; i++) {
+      panel.handleInput('pgdown');
+      panel.render(80);
+    }
+    panel.handleInput('\t');
+    panel.handleInput('\t');
+    const lastPage = panel.render(80).join('\n');
+    assert.ok(lastPage.includes('Plan step 100'));
+    assert.ok(lastPage.includes('› Approve and continue in Safe'));
+    panel.handleInput('\x1b');
+    panel.dispose();
+  });
+  assert.equal((await h.call('ExitPlanMode', {})).details.approved, false);
+  assert.equal((await h.emit('tool_call', sourceEdit))[0].block, true);
 });

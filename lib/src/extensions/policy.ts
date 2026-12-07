@@ -1,6 +1,6 @@
 import { isAbsolute, matchesGlob, resolve } from 'node:path';
 import type { Settings, Mode } from '../runtime/config.ts';
-import { canonical, within } from '../runtime/utils.ts';
+import { canonical, safePlanFile, within } from '../runtime/utils.ts';
 
 export interface Decision {
   action: 'allow' | 'ask' | 'deny';
@@ -10,6 +10,9 @@ export interface Decision {
 const readonly = new Set(['Read', 'Glob', 'Grep', 'TaskGet', 'TaskList', 'TaskOutput']);
 const workflow = new Set(['EnterPlanMode', 'ExitPlanMode', 'AskUserQuestion', 'TaskCreate', 'TaskUpdate', 'TodoWrite', 'TaskStop']);
 
+export const isPlanWrite = (name: string) => name === 'Write' || name === 'Edit';
+export const mayMutate = (name: string) => !readonly.has(name) && !workflow.has(name);
+
 export async function decide(
   name: string,
   input: Record<string, any>,
@@ -17,6 +20,7 @@ export async function decide(
   config: Settings,
   cwd: string,
   planPath?: string,
+  dispatchedName = name,
 ): Promise<Decision> {
   const originalName = name;
   if (name === 'TaskRun') name = 'Bash';
@@ -27,28 +31,27 @@ export async function decide(
   }
   const readAgent =
     name === 'Agent' &&
-    (input.agents
-      ? input.agents.every((a: any) => ['Explore', 'Plan'].includes(a.subagent_type))
+    (originalName === 'AgentBatch'
+      ? Array.isArray(input.agents) && input.agents.length > 0 && input.agents.every((a: any) => ['Explore', 'Plan'].includes(a?.subagent_type))
       : ['Explore', 'Plan'].includes(input.subagent_type));
-  const file =
-    typeof (input.file_path ?? input.notebook_path) === 'string'
-      ? await canonical(resolve(cwd, input.file_path ?? input.notebook_path))
-      : undefined;
-
-  if (mode === 'plan' && !readAgent && !readonly.has(name) && !workflow.has(name)) {
-    if (!(name === 'Write' || name === 'Edit' || name === 'NotebookEdit') || !file || file !== planPath) {
-      return {
-        action: 'deny',
-        reason: 'Plan mode permits only reads, workflow tools and the designated plan artifact. Shell and alternate tools are blocked.',
-      };
-    }
+  const planWrite = mode === 'plan' && isPlanWrite(originalName) && !!planPath &&
+    input.file_path === planPath && await safePlanFile(planPath);
+  if (mode === 'plan' && !readAgent && !readonly.has(name) && !workflow.has(name) && !planWrite) {
+    return {
+      action: 'deny',
+      reason: 'Plan mode permits only reads, workflow tools and the designated plan artifact. Shell and alternate tools are blocked.',
+    };
   }
+  const supplied = input.file_path ?? input.notebook_path;
+  const file = typeof supplied === 'string' ? await canonical(resolve(cwd, supplied)) : undefined;
+  const names = [...new Set([name, originalName, dispatchedName])];
+  const matches = async (rule: string, kind: 'allow' | 'ask' | 'deny') => {
+    for (const alias of names) if (await matchesRule(rule, alias, input, cwd, file, kind)) return true;
+    return false;
+  };
   if (mode === 'ask' || mode === 'fullAccess') {
     for (const rule of config.permissions.deny) {
-      if (
-        (await matchesRule(rule, name, input, cwd, file, 'deny')) ||
-        (originalName !== name && (await matchesRule(rule, originalName, input, cwd, file, 'deny')))
-      ) {
+      if (await matches(rule, 'deny')) {
         return { action: 'deny', reason: `deny rule: ${rule}` };
       }
     }
@@ -58,10 +61,7 @@ export async function decide(
   }
   for (const kind of ['deny', 'ask', 'allow'] as const) {
     for (const rule of config.permissions[kind]) {
-      if (
-        (await matchesRule(rule, name, input, cwd, file, kind)) ||
-        (originalName !== name && (await matchesRule(rule, originalName, input, cwd, file, kind)))
-      ) {
+      if (await matches(rule, kind)) {
         return {
           action: kind === 'deny' || (kind === 'ask' && mode === 'dontAsk') ? 'deny' : kind === 'ask' ? 'ask' : 'allow',
           reason: `${kind} rule: ${rule}`,
@@ -72,6 +72,9 @@ export async function decide(
   if (mode === 'bypassPermissions') return { action: 'allow', reason: 'Explicit bypassPermissions mode (no sandbox)' };
   if (readonly.has(name)) {
     const target = file ?? (await canonical(resolve(cwd, input.path ?? '.')));
+    if (mode === 'plan' && name === 'Read' && planPath && supplied === planPath && await safePlanFile(planPath)) {
+      return { action: 'allow', reason: 'Read designated plan artifact' };
+    }
     if (within(await canonical(cwd), target)) return { action: 'allow', reason: 'Read inside workspace' };
   }
   if (readAgent) return { action: 'allow', reason: 'Read-only child context' };
@@ -79,7 +82,7 @@ export async function decide(
   if (
     (name === 'Write' || name === 'Edit' || name === 'NotebookEdit') &&
     file &&
-    ((mode === 'acceptEdits' && within(await canonical(cwd), file)) || (mode === 'plan' && file === planPath))
+    ((mode === 'acceptEdits' && within(await canonical(cwd), file)) || planWrite)
   ) {
     return { action: 'allow', reason: 'Allowed file edit in current mode' };
   }
@@ -99,7 +102,7 @@ export async function matchesRule(
   if (!match || match[1] !== name) return false;
   if (match[2] === undefined || match[2] === '*') return true;
   const pattern = match[2];
-  if (['Read', 'Write', 'Edit', 'Glob', 'Grep', 'NotebookEdit'].includes(name)) {
+  if (['Read', 'Write', 'Edit', 'Glob', 'Grep', 'NotebookEdit', 'read', 'write', 'edit', 'find', 'grep', 'ls'].includes(name)) {
     const supplied = resolve(cwd, input.file_path ?? input.path ?? '.');
     const resolved = canonicalFile ?? (await canonical(supplied));
     const absolutePattern = isAbsolute(pattern) ? pattern : resolve(cwd, pattern);
@@ -107,7 +110,7 @@ export async function matchesRule(
     const resolvedMatch = matchesGlob(resolved, absolutePattern);
     return kind === 'allow' ? lexicalMatch && resolvedMatch : lexicalMatch || resolvedMatch;
   }
-  if (name === 'Bash') {
+  if (name === 'Bash' || name === 'bash') {
     const variants = commandVariants(String(input.command ?? ''), cwd);
     if (pattern.endsWith(':*')) {
       const prefix = shellWords(pattern.slice(0, -2));

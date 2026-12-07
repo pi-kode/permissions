@@ -76,7 +76,7 @@ export function registerStopHook(runtime: GovernanceRuntime): void {
   let stopActive = false;
   runtime.pi.on('agent_before_settle', async (_event, ctx) => {
     if (!runtime.ready) return;
-    const result = await runtime.hooks.run('Stop', { stop_hook_active: stopActive }, runtime.config, ctx.cwd, ctx.signal);
+    const result = await runtime.runHook('Stop', { stop_hook_active: stopActive }, ctx);
     if ((result.continueReason || result.deny) && !stopActive) {
       stopActive = true;
       return {

@@ -95,6 +95,7 @@ export function registerAgents(runtime: GovernanceRuntime, createSession = creat
                 runtime.config,
                 ctx.cwd,
                 runtime.state.plan?.path,
+                e.toolName,
               );
               if (
                 decision.action === 'deny' ||
