@@ -2,10 +2,12 @@
 
 Standalone `pi` governance extension providing tool permissions, planning mode, lifecycle hooks, and policy-enforced subagents.
 
-## What's new in 0.2.0
+## What's new in 0.4.0
 
 - Toggle Plan mode with `/plan`: enter planning, then run it again to approve the draft or explicitly leave without approving it. Both choices restore the previous permission mode.
-- Review drafts as rendered Markdown in the terminal. Press `r` to toggle the source, or use `/plan-path` to show the full draft path on demand.
+- Plan reviews open as a focused, full-width overlay. Headings, actions, and key hints stay fixed while the draft scrolls under a line-range indicator; press `r` to toggle the exact source and Esc to dismiss.
+- Approval controls only accept input while the overlay fits the terminal. A window too short to show the actions now prompts you to resize, and stale selections cannot approve; Esc still dismisses.
+- Drafts render Markdown subsections in your pi theme without leaking `###` markers, and control characters and terminal hyperlink escapes are neutralized so a draft cannot drive the review surface.
 - Drafts are restored on restart and kept separate when branching. Plan mode also blocks executable hooks, project permission changes, and general-purpose subagents.
 
 ## Capabilities
@@ -61,7 +63,7 @@ You can also enter from the `/permissions` mode picker or with `EnterPlanMode`. 
 
 - The composer shows the planning status. Use **`/plan-path`** to reveal the full draft path on demand. Each new plan gets its own private draft. Navigating to a branch with an inherited draft copies it before that branch can edit; restarting on the same branch restores the draft without restoring its outstanding review.
 - Plan mode allows permission-checked reads, read-only subagents, workflow metadata tools, and `Write` or `Edit` on the designated draft only. It blocks other writes, unknown tools, shell (including `!` and background launches), executable lifecycle hooks, and changes to project permission rules. Entry is refused while tracked mutating tools, hooks, or background jobs are active. This is a tool policy, not an OS sandbox; it cannot stop external processes.
-- The review opened by **`/plan`** or **`ExitPlanMode`** shows the full revision and names the permission mode that approval restores. In the terminal, a focused overlay renders the draft as Markdown in your pi theme, with review actions kept visible while the draft scrolls. Press `r` to toggle source, use arrow or page keys to scroll, Tab to move focus, and Esc to dismiss. If the window is too small to show all actions, resize it to continue. RPC clients get the draft as text. **Keep planning** accepts optional feedback; **Edit plan** saves changes for a fresh review. The agent's `ExitPlanMode` tool can leave only after explicit approval of the unchanged revision. The **Leave without approving** action is available only through the user's `/plan` command; it restores the prior mode without marking the draft approved or starting a turn. Approving via `/plan` also does not start a turn; the reviewed snapshot is available to the assistant on the next prompt.
+- The review opened by **`/plan`** or **`ExitPlanMode`** shows the full revision and names the permission mode that approval restores. In the terminal it opens as a focused, full-width overlay that renders the draft as Markdown in your pi theme, keeping the title, actions, and key hints visible while the draft scrolls under a line-range indicator. Use arrow or page keys to scroll, `r` to toggle source, Tab or Shift+Tab to move focus, Enter to choose, and Esc to dismiss. If the window is too short to show every action, the overlay asks you to resize it and ignores all other input until it fits, so a stale selection cannot approve. RPC clients get the draft as text. **Keep planning** accepts optional feedback; **Edit plan** saves changes for a fresh review. The agent's `ExitPlanMode` tool can leave only after explicit approval of the unchanged revision. The **Leave without approving** action is available only through the user's `/plan` command; it restores the prior mode without marking the draft approved or starting a turn. Approving via `/plan` also does not start a turn; the reviewed snapshot is available to the assistant on the next prompt.
 - **`AskUserQuestion`** asks 1–4 structured single-select questions (each with 2–4 options plus a custom free-text option) via TUI/RPC UI. Fails explicitly in unattended/non-UI sessions.
 
 ### 3. Lifecycle hooks
