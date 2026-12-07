@@ -535,41 +535,62 @@ test('terminal review renders Markdown, keeps source and actions accessible, and
   setCapabilities({ ...capabilities, hyperlinks: true });
   t.after(() => setCapabilities(capabilities));
   const { path, body } = await draft(h, [
-    '# Review objective', '', '**Important** [link](https://example.com)\x1b[2J', '',
+    '# Review objective', '', '### Subsection', '', '**Important** [link](https://example.com)\x1b[2J', '',
     ...Array.from({ length: 100 }, (_, i) => `- Plan step ${i + 1}`),
   ].join('\n'));
-  h.ctx.ui.custom = async (factory: any) => new Promise(resolve => {
+  h.ctx.ui.custom = async (factory: any, config: any) => new Promise(resolve => {
+    assert.equal(config.overlay, true);
+    assert.equal(config.overlayOptions.maxHeight, '100%');
     const matching: Record<string, string> = {
       '\t': 'tui.input.tab', 'pgdown': 'tui.select.pageDown', '\r': 'tui.input.submit',
     };
-    const panel = factory({ terminal: { rows: 24 }, requestRender() {} }, {}, {
+    const terminal = { rows: 24, columns: 82 };
+    let completed = false;
+    const panel = factory({ terminal, requestRender() {} }, {}, {
       matches: (data: string, key: string) => matching[data] === key,
-    }, resolve);
-    const initial = panel.render(80).join('\n');
+    }, (answer: string | undefined) => { completed = true; resolve(answer); });
+    const render = (width = 80) => {
+      const lines = panel.render(width);
+      assert.ok(lines.length <= terminal.rows);
+      return lines.join('\n');
+    };
+    const initial = render();
     assert.ok(initial.includes('› Keep planning'));
     assert.match(initial, /Rendered · Lines/);
     assert.match(initial, /Review objective/);
+    assert.match(initial, /Subsection/);
+    assert.doesNotMatch(initial, /###/);
     assert.match(initial, /Important/);
     assert.match(initial, /Plan step 1/);
     assert.match(initial, /\\u001b\[2J/);
     assert.doesNotMatch(initial, /# Review objective|\*\*Important\*\*|Plan step 100|\x1b(?:\]8|\[2J)/);
     panel.handleInput('r');
-    const source = panel.render(80).join('\n');
+    const source = render();
     assert.match(source, /Source · Lines/);
     assert.match(source, /# Review objective/);
+    assert.match(source, /### Subsection/);
     assert.match(source, /\*\*Important\*\* \[link\]\(https:\/\/example\.com\)/);
     assert.doesNotMatch(source, /\x1b/);
     panel.handleInput('r');
-    assert.match(panel.render(60).join('\n'), /Rendered · Lines/);
+    terminal.columns = 62;
+    assert.match(render(60), /Rendered · Lines/);
     for (let i = 0; i < 10; i++) {
       panel.handleInput('pgdown');
-      panel.render(80);
+      render(60);
     }
     panel.handleInput('\t');
     panel.handleInput('\t');
-    const lastPage = panel.render(80).join('\n');
+    const lastPage = render(60);
     assert.ok(lastPage.includes('Plan step 100'));
     assert.ok(lastPage.includes('› Approve and continue in Safe'));
+    terminal.rows = 6;
+    panel.handleInput('\r');
+    assert.equal(completed, false, 'resize invalidates the previously visible approval');
+    assert.match(render(60), /Resize the terminal/);
+    panel.handleInput('\r');
+    assert.equal(completed, false, 'approval is unavailable while controls do not fit');
+    terminal.rows = 14;
+    assert.match(render(60), /› Approve and continue in Safe/);
     panel.handleInput('\x1b');
     panel.dispose();
   });

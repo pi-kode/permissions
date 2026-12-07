@@ -1,5 +1,5 @@
 import { getMarkdownTheme, truncateToVisualLines, type ExtensionContext } from '@earendil-works/pi-coding-agent';
-import { Markdown } from '@earendil-works/pi-tui';
+import { Markdown, matchesKey, stripTerminalSequences, truncateToWidth } from '@earendil-works/pi-tui';
 
 import type { Mode } from './config.ts';
 
@@ -46,7 +46,13 @@ function selectReview(
     let widthCache = 0;
     let showSource = false;
     let lines: string[] = [];
-    const markdown = new Markdown(body, 0, 0, getMarkdownTheme());
+    let actionableAt: { rows: number; columns: number } | undefined;
+    const theme = getMarkdownTheme();
+    const markdown = new Markdown(body, 0, 0, {
+      ...theme,
+      // pi styles the generated subsection prefix separately from the heading text.
+      heading: text => /^#{3,6} $/.test(stripTerminalSequences(text)) ? '' : theme.heading(text),
+    });
     const cancel = () => done(undefined);
     if (signal.aborted) cancel();
     else signal.addEventListener('abort', cancel, { once: true });
@@ -64,32 +70,44 @@ function selectReview(
         const actions = options.flatMap((label, index) => wrap(`${selected === index ? '›' : ' '} ${label}`, width));
         const toggle = showSource ? 'rendered view' : 'source view';
         const hint = wrap(`↑↓ / PgUp / PgDn: scroll · r: ${toggle} · Tab: focus · Enter: choose · Esc: dismiss`, width);
-        pageSize = Math.max(1, tui.terminal.rows - heading.length - actions.length - hint.length - 4);
+        const { rows, columns } = tui.terminal;
+        // The overlay owns these rows. Budget for the blank line and the one-line range indicator, too.
+        pageSize = rows - heading.length - actions.length - hint.length - 2;
+        if (pageSize < 1) {
+          actionableAt = undefined;
+          return wrap('Resize the terminal to review the plan, or press Esc to dismiss.', width).slice(0, rows);
+        }
+        actionableAt = { rows, columns };
         offset = Math.max(0, Math.min(offset, lines.length - pageSize));
         const start = lines.length ? offset + 1 : 0;
         const end = Math.min(offset + pageSize, lines.length);
-        const range = wrap(`${showSource ? 'Source' : 'Rendered'} · Lines ${start}–${end} of ${lines.length}`, width);
-        return [...heading, '', ...lines.slice(offset, end), ...range, ...actions, ...hint];
+        const range = truncateToWidth(`${showSource ? 'Source' : 'Rendered'} · Lines ${start}–${end} of ${lines.length}`, width);
+        return [...heading, '', ...lines.slice(offset, end), range, ...actions, ...hint];
       },
       handleInput(data: string) {
-        if (data === '\x1b' || keys.matches(data, 'tui.select.cancel')) return cancel();
-        if (data === '\r' || data === '\n' || keys.matches(data, 'tui.input.submit')) return done(options[selected]);
-        if (data === 'r') {
+        if (matchesKey(data, 'escape') || keys.matches(data, 'tui.select.cancel')) return cancel();
+        if (actionableAt?.rows !== tui.terminal.rows || actionableAt.columns !== tui.terminal.columns) return;
+        if (matchesKey(data, 'enter') || keys.matches(data, 'tui.input.submit')) return done(options[selected]);
+        if (matchesKey(data, 'r')) {
           showSource = !showSource;
           offset = 0;
           widthCache = 0;
         } else if (keys.matches(data, 'tui.input.tab')) selected = (selected + 1) % options.length;
-        else if (data === '\x1b[Z') selected = (selected + options.length - 1) % options.length;
+        else if (matchesKey(data, 'shift+tab')) selected = (selected + options.length - 1) % options.length;
         else if (keys.matches(data, 'tui.select.up')) offset--;
         else if (keys.matches(data, 'tui.select.down')) offset++;
         else if (keys.matches(data, 'tui.select.pageUp')) offset -= pageSize;
         else if (keys.matches(data, 'tui.select.pageDown')) offset += pageSize;
         tui.requestRender();
       },
-      invalidate() { widthCache = 0; markdown.invalidate(); },
+      invalidate() { widthCache = 0; actionableAt = undefined; markdown.invalidate(); },
       dispose() { signal.removeEventListener('abort', cancel); },
     };
-  }, { blocked: { kind: 'question', message: title } });
+  }, {
+    overlay: true,
+    overlayOptions: { width: '100%', maxHeight: '100%', margin: { left: 1, right: 1 } },
+    blocked: { kind: 'question', message: title },
+  });
 }
 
 function dismissOnAbort<T>(signal: AbortSignal, dismissed: T, prompt: () => Promise<T>): Promise<T> {
