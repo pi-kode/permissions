@@ -28,6 +28,16 @@ export interface GovernanceState {
   plan?: PlanState;
 }
 
+const modeLabels: Record<Mode, string> = {
+  safe: 'Auto Accept',
+  ask: 'Ask Everything',
+  fullAccess: 'Full Access',
+  acceptEdits: 'Accept Edits',
+  plan: 'Plan',
+  dontAsk: 'Don’t Ask',
+  bypassPermissions: 'Bypass Permissions',
+};
+
 export const initialState = (): GovernanceState => ({ version: 1, mode: 'safe' });
 
 function normalizeMode(mode: unknown): Mode {
@@ -120,7 +130,7 @@ export class GovernanceRuntime {
 
   status(ctx: ExtensionContext): void {
     const plan = this.state.mode === 'plan';
-    ctx.ui.setStatus('code-compat', plan ? 'Plan mode · source edits and shell blocked' : `PK ${this.state.mode}`);
+    ctx.ui.setStatus('code-compat', plan ? 'Plan mode · source edits and shell blocked' : `PK ${modeLabels[this.state.mode] ?? this.state.mode}`);
     ctx.ui.setWidget?.('code-compat:plan', plan ? [
       `Plan mode · source edits and shell blocked · ${this.planning.reviewing ? 'Waiting for approval' : this.planning.phase}`,
       this.state.plan ? 'Use /plan-path to see the draft location' : 'Draft unavailable',

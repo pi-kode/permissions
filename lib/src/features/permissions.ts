@@ -8,6 +8,7 @@ import { decide, isPlanWrite, mayMutate, shellWords, withoutRedundantCd } from '
 import { registerStopHook } from '../extensions/hooks.ts';
 import { registerPlanning } from '../extensions/planning.ts';
 import { registerAgents } from '../extensions/agents.ts';
+import { selectSearchableMenu, type MenuItem } from '../runtime/permission-menu.ts';
 
 const CHANNEL = 'pi-ko:governance:v1';
 
@@ -60,12 +61,36 @@ export function installGovernance(pi: ExtensionAPI, createSession = createAgentS
   registerStopHook(r);
 
   const choices = [
-    'Safe — allow workspace reads and workflow operations',
+    'Auto Accept — allow non-dangerous operations and workspace reads',
     'Ask Everything — approve every tool call',
     'Full Access — allow all operations except explicit deny rules',
     'Plan — source edits and shell blocked',
   ];
   const selectableModes = ['safe', 'ask', 'fullAccess', 'plan'] as const;
+  type PermissionChoice =
+    | { kind: 'mode'; mode: (typeof selectableModes)[number] }
+    | { kind: 'rule'; ruleKind: string; rule: string };
+
+  const permissionMenuItems = (): MenuItem<PermissionChoice>[] => [
+    ...selectableModes.map((mode, index): MenuItem<PermissionChoice> => ({
+      label: choices[index],
+      detail: mode === 'safe' ? 'default' : undefined,
+      searchText: `mode ${mode} ${choices[index]}`,
+      value: { kind: 'mode', mode },
+    })),
+    ...(['allow', 'ask', 'deny'] as const).flatMap(kind =>
+      r.config.permissions[kind].map((rule): MenuItem<PermissionChoice> => ({
+        label: `${kind}: ${rule}`,
+        searchText: `rule ${kind} ${rule}`,
+        value: { kind: 'rule', ruleKind: kind, rule },
+      })),
+    ),
+    ...[...sessionRules].map((rule): MenuItem<PermissionChoice> => ({
+      label: `session allow: ${rule}`,
+      searchText: `rule session allow ${rule}`,
+      value: { kind: 'rule', ruleKind: 'session allow', rule },
+    })),
+  ];
 
   const wildcards = (aliased: string, input: any, target?: string, cwd = ''): string[] => {
     const out: string[] = [];
@@ -108,22 +133,42 @@ export function installGovernance(pi: ExtensionAPI, createSession = createAgentS
 
   pi.registerCommand('permissions', {
     description:
-      'Select Safe, Ask Everything, Full Access, or Plan; /permissions mode safe|ask|fullAccess|plan; /permissions allow|ask|deny Tool',
+      'Select Auto Accept, Ask Everything, Full Access, or Plan; /permissions mode safe|ask|fullAccess|plan; /permissions allow|ask|deny Tool',
     handler: async (args, ctx) => {
       let [operation, ...rest] = args.trim().split(/\s+/);
       let value = rest.join(' ');
       const epoch = r.planning.generation;
       if (!operation || (operation === 'mode' && !value)) {
         if (r.state.mode === 'plan') throw Error('Use /plan to leave Plan mode, or ExitPlanMode to request approval');
-        if (!ctx.hasUI) throw Error('Use /permissions mode safe, ask or fullAccess');
-        const selected = await ctx.ui.select('Permission mode', choices);
-        if (!selected || epoch !== r.planning.generation) return;
-        operation = 'mode';
-        value = selectableModes[choices.indexOf(selected)];
+        if (!ctx.hasUI) throw Error('Use /permissions mode safe (Auto Accept), ask or fullAccess');
+        if (ctx.mode === 'tui' && typeof ctx.ui.custom === 'function') {
+          const picked = await selectSearchableMenu(ctx, 'Permissions — search modes and rules', permissionMenuItems());
+          if (!picked || epoch !== r.planning.generation) return;
+          if (picked.kind === 'rule') {
+            ctx.ui.notify(`${picked.ruleKind} rule: ${picked.rule}`, 'info');
+            await r.reload(ctx);
+            r.message(
+              humanReadable({
+                mode: r.state.mode,
+                rules: r.config.permissions,
+                sessionApprovals: grants.size,
+                sessionRules: [...sessionRules],
+              }),
+            );
+            return;
+          }
+          operation = 'mode';
+          value = picked.mode;
+        } else {
+          const selected = await ctx.ui.select('Permission mode', choices);
+          if (!selected || epoch !== r.planning.generation) return;
+          operation = 'mode';
+          value = selectableModes[choices.indexOf(selected)];
+        }
       }
       if (operation === 'mode') {
         if (!modes.includes(value as any)) {
-          throw Error('Use safe, ask or fullAccess, or enter planning with /plan (legacy modes: acceptEdits, dontAsk, bypassPermissions)');
+          throw Error('Use safe, ask or fullAccess (Auto Accept is the safe default), or enter planning with /plan (legacy modes: acceptEdits, dontAsk, bypassPermissions)');
         }
         if (!r.ready || r.planning.entering) throw Error('Permission transition in progress');
         if (value === 'plan') {

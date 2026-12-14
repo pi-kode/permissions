@@ -20,7 +20,7 @@ export type PlanReviewResponse = Pick<PlanReviewRequest, 'requestId' | 'planId' 
 );
 
 const returnModes: Record<ReturnMode, [string, string]> = {
-  safe: ['Safe', 'Edits and shell remain subject to your permission rules.'],
+  safe: ['Auto Accept', 'Workspace reads and non-dangerous read-only commands are allowed; other operations need approval.'],
   ask: ['Ask Everything', 'Every operation subject to permission policy needs approval.'],
   fullAccess: ['Full Access', 'Edits and shell can run without approval unless explicitly denied.'],
   acceptEdits: ['Accept Edits', 'Workspace edits are allowed unless restricted by a rule.'],

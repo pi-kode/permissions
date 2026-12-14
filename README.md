@@ -18,9 +18,9 @@ Intercepts tool calls and evaluates them against the active permission mode and 
 
 #### Permission modes
 
-Run `/permissions` or `/permissions mode` to open the mode picker, or switch directly with `/permissions mode <mode>`:
+Run `/permissions` or `/permissions mode` to open the picker, or switch directly with `/permissions mode <mode>`. In the TUI the picker is searchable: type to filter modes and configured/session permission rules, use Up/Down or PgUp/PgDn to move, Enter to switch mode or inspect a rule, and Esc to cancel. Non-TUI and RPC sessions fall back to the plain mode selector.
 
-- **Safe** (`safe`, default): automatically allows workspace reads (`Read`, `Glob`, `Grep`, `TaskGet`, `TaskList`, `TaskOutput` within the workspace), read-only subagents (`Explore`, `Plan`), and workflow tools. File mutations, shell commands, and other operations require approval unless matched by an `allow` rule.
+- **Auto Accept** (`safe`, default): automatically allows workspace reads (`Read`, `Glob`, `Grep`, `TaskGet`, `TaskList`, `TaskOutput` within the workspace), read-only subagents (`Explore`, `Plan`), workflow tools, and non-dangerous read-only shell commands. Safe shell commands are limited to strict tokenization with no pipes, redirections, expansions, or compound operators: `ls` within the workspace; `cat`, `head`, `tail`, and `wc` on workspace files that are not sensitive (such as `.env*`, keys, credentials, or `.git`); `pwd`; and read-only git queries (`status`, `diff`, `log`, `show`, `blame`, `branch` listing, `rev-parse`, `describe`, `ls-files`, `ls-tree`, `grep`, `shortlog`) with dangerous output/execution options blocked. File mutations, other shell commands, paths outside the workspace, and sensitive files require approval unless matched by an `allow` rule; explicit `ask` and `deny` rules take precedence.
 - **Ask Everything** (`ask`): requires approval before every tool call, including reads and calls covered by `allow` rules. Session approvals are not reused. Explicit `deny` rules still block.
 - **Full Access** (`fullAccess`): allows operations without approval, including those covered by `ask` rules. Explicit `deny` rules still apply. Full Access does not grant operating-system privileges or bypass external sandboxes.
 - **Plan** (`plan`): blocks source edits and shell while the agent researches and drafts a plan. Restore the previous mode by approving the reviewed revision or explicitly leaving without approval via `/plan`.
@@ -59,7 +59,7 @@ Rules are evaluated in order: `deny`, then `ask`, then `allow`.
 | `/plan <task>` | Enter Plan mode if needed and send a planning task to the assistant. |
 | `/plan-path` | Show the full path of the current or most recent draft. |
 
-You can also enter from the `/permissions` mode picker or with `EnterPlanMode`. Set `permissions.defaultMode` to `plan` to start new sessions in Plan mode with Safe as the return mode.
+You can also enter from the `/permissions` mode picker or with `EnterPlanMode`. Set `permissions.defaultMode` to `plan` to start new sessions in Plan mode with Auto Accept as the return mode.
 
 - The composer shows the planning status. Use **`/plan-path`** to reveal the full draft path on demand. Each new plan gets its own private draft. Navigating to a branch with an inherited draft copies it before that branch can edit; restarting on the same branch restores the draft without restoring its outstanding review.
 - Plan mode allows permission-checked reads, read-only subagents, workflow metadata tools, and `Write` or `Edit` on the designated draft only. It blocks other writes, unknown tools, shell (including `!` and background launches), executable lifecycle hooks, and changes to project permission rules. Entry is refused while tracked mutating tools, hooks, or background jobs are active. This is a tool policy, not an OS sandbox; it cannot stop external processes.

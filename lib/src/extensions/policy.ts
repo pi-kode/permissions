@@ -1,4 +1,4 @@
-import { isAbsolute, matchesGlob, resolve } from 'node:path';
+import { isAbsolute, matchesGlob, relative, resolve, sep } from 'node:path';
 import type { Settings, Mode } from '../runtime/config.ts';
 import { canonical, safePlanFile, within } from '../runtime/utils.ts';
 
@@ -85,6 +85,9 @@ export async function decide(
     ((mode === 'acceptEdits' && within(await canonical(cwd), file)) || planWrite)
   ) {
     return { action: 'allow', reason: 'Allowed file edit in current mode' };
+  }
+  if (mode === 'safe' && (name === 'Bash' || name === 'bash') && await isSafeShellCommand(String(input.command ?? ''), cwd)) {
+    return { action: 'allow', reason: 'Auto Accept: non-dangerous read-only command' };
   }
   if (mode === 'dontAsk') return { action: 'deny', reason: 'dontAsk denies operations without an allow decision' };
   return { action: 'ask', reason: 'Operation needs explicit approval' };
@@ -192,4 +195,163 @@ export function shellWords(command: string): string[] | undefined {
   if (quote) return;
   if (started) words.push(word);
   return words.length ? words : undefined;
+}
+
+const sensitivePathPattern =
+  /(?:^|\/)(?:\.env(?:\.[^/]*)?|\.npmrc|\.netrc|\.git-credentials|id_rsa(?:\.pub)?|id_dsa(?:\.pub)?|id_ecdsa(?:\.pub)?|id_ed25519(?:\.pub)?|\.?credentials(?:\.json)?|secrets?(?:\.[^/]*)?|\.git)(?:\/|$)|\.(?:pem|key|p12|pfx|jks|keystore)$|(?:^|\/)(?:\.ssh|\.aws|\.gnupg)(?:\/|$)/i;
+
+const safeGitSubcommands = new Set([
+  'status', 'diff', 'log', 'show', 'blame', 'rev-parse', 'describe', 'ls-files', 'ls-tree', 'grep', 'shortlog',
+]);
+
+const unsafeGitFlags = [
+  '--output', '--ext-diff', '--textconv', '--open-files-in-pager', '--pager', '--exec', '--upload-pack',
+  '--receive-pack', '--no-index', '--config-env', '--exec-path', '--contents', '--file',
+  '--exclude-from', '--exclude-per-directory', '--pathspec-from-file',
+];
+
+function unsafeGitFlag(arg: string): boolean {
+  if (arg.startsWith('--')) {
+    const flag = arg.split('=')[0];
+    return flag.length >= 3 && unsafeGitFlags.some(candidate => candidate.startsWith(flag));
+  }
+  return arg.startsWith('-O') || arg.startsWith('-f');
+}
+
+async function safePathToken(
+  token: string,
+  cwd: string,
+  cwdCanonical: string,
+  sensitive: boolean,
+): Promise<boolean> {
+  if (!token || token === '-' || token.includes('\0')) return false;
+  let target: string;
+  try {
+    target = await canonical(resolve(cwd, token));
+  } catch {
+    return false;
+  }
+  if (!within(cwdCanonical, target)) return false;
+  if (!sensitive) return true;
+  const relativePath = relative(cwdCanonical, target).split(sep).join('/');
+  return !sensitivePathPattern.test(relativePath);
+}
+
+async function safeFileArgs(
+  args: string[],
+  cwd: string,
+  cwdCanonical: string,
+  flagPattern: RegExp,
+): Promise<boolean> {
+  let files = 0;
+  let afterTerminator = false;
+  for (const arg of args) {
+    if (!afterTerminator && arg === '--') {
+      afterTerminator = true;
+      continue;
+    }
+    if (!afterTerminator && arg.startsWith('-')) {
+      if (arg === '-' || !flagPattern.test(arg)) return false;
+      continue;
+    }
+    if (!(await safePathToken(arg, cwd, cwdCanonical, true))) return false;
+    files++;
+  }
+  return files > 0;
+}
+
+async function safeHeadOrTail(args: string[], cwd: string, cwdCanonical: string): Promise<boolean> {
+  let files = 0;
+  let afterTerminator = false;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (!afterTerminator && arg === '--') {
+      afterTerminator = true;
+      continue;
+    }
+    if (!afterTerminator && arg.startsWith('-')) {
+      if (arg === '-') return false;
+      if (arg === '-n' || arg === '-c') {
+        const next = args[++i];
+        if (!next || !/^\d+$/.test(next)) return false;
+        continue;
+      }
+      if (/^-[nc]\d+$/.test(arg) || /^-[qv]+$/.test(arg)) continue;
+      return false;
+    }
+    if (!(await safePathToken(arg, cwd, cwdCanonical, true))) return false;
+    files++;
+  }
+  return files > 0;
+}
+
+async function safeLs(args: string[], cwd: string, cwdCanonical: string): Promise<boolean> {
+  let afterTerminator = false;
+  for (const arg of args) {
+    if (!afterTerminator && arg === '--') {
+      afterTerminator = true;
+      continue;
+    }
+    if (!afterTerminator && arg.startsWith('-')) {
+      if (arg === '-') return false;
+      continue;
+    }
+    if (!(await safePathToken(arg, cwd, cwdCanonical, false))) return false;
+  }
+  return true;
+}
+
+function safeGitBranch(args: string[]): boolean {
+  return args.every(arg => /^(?:-a|--all|-r|--remotes|-v|-vv|--verbose|-l|--list|--show-current|--no-color|-i|--ignore-case|--no-abbrev|--color(?:=.*)?|--abbrev(?:=.*)?|--sort=.*|--format=.*)$/.test(arg));
+}
+
+async function safeGit(args: string[], cwd: string, cwdCanonical: string): Promise<boolean> {
+  const subcommand = args[0];
+  if (!subcommand || subcommand.startsWith('-')) return false;
+  if (subcommand === 'branch') return safeGitBranch(args.slice(1));
+  if (!safeGitSubcommands.has(subcommand)) return false;
+  let afterTerminator = false;
+  for (const arg of args.slice(1)) {
+    if (!afterTerminator && arg === '--') {
+      afterTerminator = true;
+      continue;
+    }
+    if (!afterTerminator && arg.startsWith('-')) {
+      if (arg === '-' || unsafeGitFlag(arg)) return false;
+      continue;
+    }
+    if (!(await safePathToken(arg, cwd, cwdCanonical, false))) return false;
+  }
+  return true;
+}
+
+export async function isSafeShellCommand(command: string, cwd: string): Promise<boolean> {
+  if (!command.trim() || /[\r\n\0]/.test(command)) return false;
+  let candidate = command;
+  for (let i = 0; i < 16; i++) {
+    const next = withoutRedundantCd(candidate, cwd);
+    if (!next || next === candidate) break;
+    candidate = next;
+  }
+  const words = shellWords(candidate);
+  if (!words) return false;
+  const [name, ...args] = words;
+  const cwdCanonical = await canonical(cwd);
+  switch (name) {
+    case 'ls':
+      return safeLs(args, cwd, cwdCanonical);
+    case 'cat':
+      return safeFileArgs(args, cwd, cwdCanonical, /^-[nbsETvAetu]+$/);
+    case 'wc':
+      return safeFileArgs(args, cwd, cwdCanonical, /^-[lwcmL]+$/);
+    case 'head':
+    case 'tail':
+      return safeHeadOrTail(args, cwd, cwdCanonical);
+    case 'pwd':
+      return args.every(arg => /^-[LP]+$/.test(arg));
+    case 'git':
+      return safeGit(args, cwd, cwdCanonical);
+    default:
+      return false;
+  }
 }
