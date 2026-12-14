@@ -9,6 +9,8 @@ Standalone `pi` governance extension providing tool permissions, planning mode, 
 - Approval controls only accept input while the overlay fits the terminal. A window too short to show the actions now prompts you to resize, and stale selections cannot approve; Esc still dismisses.
 - Drafts render Markdown subsections in your pi theme without leaking `###` markers, and control characters and terminal hyperlink escapes are neutralized so a draft cannot drive the review surface.
 - Drafts are restored on restart and kept separate when branching. Plan mode also blocks executable hooks, project permission changes, and general-purpose subagents.
+- Agent-initiated `EnterPlanMode` always asks first: the TUI shows bordered **Yes, start a plan** / **No, not now** option cards and only enters Plan mode after you pick Yes. Unattended calls fail explicitly instead of assuming consent.
+- Plan mode prompts render each pickable option as a bordered card in the TUI: the start confirmation, `AskUserQuestion` choices, and the plan review actions.
 
 ## Capabilities
 
@@ -18,16 +20,19 @@ Intercepts tool calls and evaluates them against the active permission mode and 
 
 #### Permission modes
 
-Run `/permissions` or `/permissions mode` to open the mode picker, or switch directly with `/permissions mode <mode>`:
+Run `/permissions` or `/permissions mode` to open the picker, or switch directly with `/permissions mode <mode>`. In the TUI the picker opens in place of the composer and is searchable: type to filter modes and configured/session permission rules, use Up/Down or PgUp/PgDn to move, Enter to switch mode or inspect a rule, and Esc to cancel. Non-TUI and RPC sessions fall back to the plain mode selector.
 
-- **Safe** (`safe`, default): automatically allows workspace reads (`Read`, `Glob`, `Grep`, `TaskGet`, `TaskList`, `TaskOutput` within the workspace), read-only subagents (`Explore`, `Plan`), and workflow tools. File mutations, shell commands, and other operations require approval unless matched by an `allow` rule.
+- **Auto Accept** (`auto-accept`, default): automatically allows workspace reads (`Read`, `Glob`, `Grep`, `TaskGet`, `TaskList`, `TaskOutput` within the workspace), read-only subagents (`Explore`, `Plan`), workflow tools, and non-dangerous read-only shell commands. Safe shell commands are limited to strict tokenization with no pipes, redirections, expansions, or compound operators: `ls` within the workspace; `cat`, `head`, `tail`, and `wc` on workspace files that are not sensitive (such as `.env*`, keys, credentials, or `.git`); `pwd`; and read-only git queries (`status`, `diff`, `log`, `show`, `blame`, `branch` listing, `rev-parse`, `describe`, `ls-files`, `ls-tree`, `grep`, `shortlog`) with dangerous output/execution options blocked. `git --no-pager` is supported for these queries, and `git -C <workspace directory> status` works too. File mutations, other shell commands, paths outside the workspace, and sensitive files require approval unless matched by an `allow` rule; explicit `ask` and `deny` rules take precedence.
 - **Ask Everything** (`ask`): requires approval before every tool call, including reads and calls covered by `allow` rules. Session approvals are not reused. Explicit `deny` rules still block.
+- **Accept Edits** (`acceptEdits`): like Qwen Code's Auto-Edit, allows workspace reads and edits without prompting. Shell commands (including read-only shell commands) and edits that resolve outside the workspace still ask unless matched by an `allow` rule. Explicit `ask` and `deny` rules take precedence.
 - **Full Access** (`fullAccess`): allows operations without approval, including those covered by `ask` rules. Explicit `deny` rules still apply. Full Access does not grant operating-system privileges or bypass external sandboxes.
 - **Plan** (`plan`): blocks source edits and shell while the agent researches and drafts a plan. Restore the previous mode by approving the reviewed revision or explicitly leaving without approval via `/plan`.
 
-Legacy modes (`acceptEdits`, `dontAsk`, `bypassPermissions`) remain supported; legacy `default` session state is normalized to `safe` on restore. Mode selection is persisted per session branch.
+Use `/permissions mode acceptEdits` to stop approving routine edits without granting Full Access. For a command you trust in a trusted project, add an exact rule such as `/permissions allow Bash(npm test)`. Only allow commands whose effects you trust: a test or build script can execute arbitrary code, and permission rules are not an OS sandbox. To start new sessions in Accept Edits, set `permissions.defaultMode` to `acceptEdits`.
 
-Use `/permissions status` to inspect the active mode, loaded rules, session approval count, and session wildcard rules. While in Plan mode, use `/plan` to open the review instead of the mode picker. The agent can request approval with `ExitPlanMode`.
+The old `safe` ID is accepted in commands, settings, and saved sessions as an alias for `auto-accept`. Legacy `default` session state also restores as `auto-accept`. Legacy modes `dontAsk` and `bypassPermissions` remain supported. Mode selection is persisted per session branch.
+
+Use `/permissions status` to inspect the active mode (for example, `Auto Accept (auto-accept)`), loaded rules, session approval count, and session wildcard rules. While in Plan mode, use `/plan` to open the review instead of the mode picker. The agent can request approval with `ExitPlanMode`.
 
 #### Interactive approvals and session grants
 
@@ -59,12 +64,12 @@ Rules are evaluated in order: `deny`, then `ask`, then `allow`.
 | `/plan <task>` | Enter Plan mode if needed and send a planning task to the assistant. |
 | `/plan-path` | Show the full path of the current or most recent draft. |
 
-You can also enter from the `/permissions` mode picker or with `EnterPlanMode`. Set `permissions.defaultMode` to `plan` to start new sessions in Plan mode with Safe as the return mode.
+You can also enter from the `/permissions` mode picker or with `EnterPlanMode`. When the agent calls `EnterPlanMode`, it first asks **“Would you like to start a plan?”** with explicit bordered **Yes, start a plan** and **No, not now** options; Plan mode starts only after you choose Yes, and a declined or dismissed prompt leaves the current mode unchanged. Set `permissions.defaultMode` to `plan` to start new sessions in Plan mode with Auto Accept as the return mode.
 
 - The composer shows the planning status. Use **`/plan-path`** to reveal the full draft path on demand. Each new plan gets its own private draft. Navigating to a branch with an inherited draft copies it before that branch can edit; restarting on the same branch restores the draft without restoring its outstanding review.
 - Plan mode allows permission-checked reads, read-only subagents, workflow metadata tools, and `Write` or `Edit` on the designated draft only. It blocks other writes, unknown tools, shell (including `!` and background launches), executable lifecycle hooks, and changes to project permission rules. Entry is refused while tracked mutating tools, hooks, or background jobs are active. This is a tool policy, not an OS sandbox; it cannot stop external processes.
-- The review opened by **`/plan`** or **`ExitPlanMode`** shows the full revision and names the permission mode that approval restores. In the terminal it opens as a focused, full-width overlay that renders the draft as Markdown in your pi theme, keeping the title, actions, and key hints visible while the draft scrolls under a line-range indicator. Use arrow or page keys to scroll, `r` to toggle source, Tab or Shift+Tab to move focus, Enter to choose, and Esc to dismiss. If the window is too short to show every action, the overlay asks you to resize it and ignores all other input until it fits, so a stale selection cannot approve. RPC clients get the draft as text. **Keep planning** accepts optional feedback; **Edit plan** saves changes for a fresh review. The agent's `ExitPlanMode` tool can leave only after explicit approval of the unchanged revision. The **Leave without approving** action is available only through the user's `/plan` command; it restores the prior mode without marking the draft approved or starting a turn. Approving via `/plan` also does not start a turn; the reviewed snapshot is available to the assistant on the next prompt.
-- **`AskUserQuestion`** asks 1–4 structured single-select questions (each with 2–4 options plus a custom free-text option) via TUI/RPC UI. Fails explicitly in unattended/non-UI sessions.
+- The review opened by **`/plan`** or **`ExitPlanMode`** shows the full revision and names the permission mode that approval restores. In the terminal it opens as a focused, full-width overlay that renders the draft as Markdown in your pi theme, keeping the title, actions, and key hints visible while the draft scrolls under a line-range indicator. Use arrow or page keys to scroll, `r` to toggle source, Tab or Shift+Tab to move between the bordered action cards, Enter to choose, and Esc to dismiss. If the window is too short to show every action, the overlay asks you to resize it and ignores all other input until it fits, so a stale selection cannot approve. RPC clients get the draft as text. **Keep planning** accepts optional feedback; **Edit plan** saves changes for a fresh review. The agent's `ExitPlanMode` tool can leave only after explicit approval of the unchanged revision. The **Leave without approving** action is available only through the user's `/plan` command; it restores the prior mode without marking the draft approved or starting a turn. Approving via `/plan` also does not start a turn; the reviewed snapshot is available to the assistant on the next prompt.
+- **`AskUserQuestion`** asks 1–4 structured single-select questions (each with 2–4 options plus a custom free-text option) via TUI/RPC UI. In the TUI each option is a bordered, arrow-key selectable card; RPC clients get the plain selector with the same labels. Fails explicitly in unattended/non-UI sessions.
 
 ### 3. Lifecycle hooks
 
@@ -102,7 +107,7 @@ Example `.pi/settings.json`:
 ```json
 {
   "permissions": {
-    "defaultMode": "safe",
+    "defaultMode": "auto-accept",
     "allow": ["Bash(npm test:*)"],
     "ask": ["Write(src/**)"],
     "deny": ["Bash(rm -rf:*)"]

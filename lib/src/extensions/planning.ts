@@ -10,6 +10,7 @@ import type { PlanReviewRequest } from '../runtime/approvals.ts';
 import { modes } from '../runtime/config.ts';
 import { atomicWrite, canonical, hash, safePlanFile, textResult, humanReadable } from '../runtime/utils.ts';
 import { object } from '../runtime/schema.ts';
+import { selectOption } from '../runtime/option-picker.ts';
 
 const uuid = /^[a-f0-9-]{36}$/;
 
@@ -78,6 +79,12 @@ export class Planning {
     }
   }
 
+  async ensureEnterable(): Promise<void> {
+    if (this.entry) throw Error('Plan entry is already in progress');
+    if (this.inFlight.size || this.effects) throw Error('Wait for active tools or hooks to finish before entering plan mode');
+    await this.checkJobs();
+  }
+
   async enter(ctx: ExtensionContext, task?: string, fork = false): Promise<PlanState> {
     const r = this.runtime;
     const state = r.state;
@@ -114,7 +121,7 @@ export class Planning {
         if (bytes) await atomicWrite(path, bytes);
       }
       if (epoch !== this.epoch || state !== r.state) throw Error('Session changed during plan entry');
-      const previousMode = current?.previousMode ?? (state.mode === 'plan' ? 'safe' : state.mode);
+      const previousMode = current?.previousMode ?? (state.mode === 'plan' ? 'auto-accept' : state.mode);
       const plan: PlanState = {
         planId, path, previousMode, status: 'draft', task: current?.task ?? task,
       };
@@ -241,9 +248,35 @@ export function registerPlanning(runtime: GovernanceRuntime): void {
   runtime.register(
     object({ task: Type.Optional(Type.String({ minLength: 1 })) }),
     'EnterPlanMode',
-    'Enter Plan mode. Reads are allowed; source edits and shell are blocked. Only the designated plan file may be edited.',
+    'Ask the user whether they want to start a plan, and enter Plan mode only if they choose Yes. Reads are allowed; source edits and shell are blocked. Only the designated plan file may be edited.',
     true,
-    async (input, ctx) => {
+    async (input, ctx, signal) => {
+      if (runtime.state.mode !== 'plan') {
+        if (!ctx.hasUI) throw new Error('EnterPlanMode requires a connected TUI or RPC UI to ask whether to start a plan');
+        await planning.ensureEnterable();
+        const epoch = planning.generation;
+        const start = await selectOption<boolean>(ctx, 'Would you like to start a plan?', [
+          {
+            label: 'Yes, start a plan',
+            description: 'Enter Plan mode; source edits and shell are blocked while I research and draft the plan.',
+            value: true,
+          },
+          {
+            label: 'No, not now',
+            description: 'Stay in the current mode and continue without Plan mode.',
+            value: false,
+          },
+        ], { signal });
+        if (epoch !== planning.generation || !runtime.ready) {
+          throw Error('Permission state changed; retry on the next turn');
+        }
+        if (start !== true) {
+          return textResult(
+            'The user chose not to start a plan. Stay in the current mode and continue without Plan mode.',
+            { started: false },
+          );
+        }
+      }
       const plan = await planning.enter(ctx, input.task);
       planning.phase = 'Researching';
       return textResult(
@@ -251,9 +284,11 @@ export function registerPlanning(runtime: GovernanceRuntime): void {
         { plan },
       );
     },
-    (result, _options, _theme, { isError }) => new Text(
-      isError ? result.content.flatMap(block => block.type === 'text' ? [block.text] : []).join('\n') : entryNotice, 0, 0,
-    ),
+    (result, _options, _theme, { isError }) => {
+      const declined = result.details?.started === false;
+      const content = result.content.flatMap(block => block.type === 'text' ? [block.text] : []).join('\n');
+      return new Text(isError || declined ? content : entryNotice, 0, 0);
+    },
   );
 
   runtime.register(
@@ -288,12 +323,15 @@ export function registerPlanning(runtime: GovernanceRuntime): void {
       try {
         for (const question of input.questions) {
           const other = '[Enter a custom answer]';
-          const selected = await ctx.ui.select(
-            question.question,
-            [...question.options.map((o: any) => `${o.label}: ${o.description}`), other],
-            { signal },
-          );
-          if (!selected) throw new Error('Question cancelled');
+          const selected = await selectOption<string>(ctx, question.question, [
+            ...question.options.map((o: any) => ({
+              label: o.label,
+              description: o.description,
+              value: `${o.label}: ${o.description}`,
+            })),
+            { label: other, value: other },
+          ], { signal });
+          if (selected === undefined) throw new Error('Question cancelled');
           const answer = selected === other ? await ctx.ui.input(question.question, '', { signal }) : selected;
           if (answer === undefined) throw new Error('Question cancelled');
           answers[question.question] = answer;
