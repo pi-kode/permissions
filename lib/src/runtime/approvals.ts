@@ -2,6 +2,7 @@ import { getMarkdownTheme, truncateToVisualLines, type ExtensionContext } from '
 import { Markdown, matchesKey, stripTerminalSequences, truncateToWidth } from '@earendil-works/pi-tui';
 
 import type { Mode } from './config.ts';
+import { renderOptionCard } from './option-picker.ts';
 
 export type ReturnMode = Exclude<Mode, 'plan'>;
 
@@ -39,7 +40,7 @@ function selectReview(
   ctx: ExtensionContext, title: string, effect: string, body: string, options: string[], signal: AbortSignal,
 ): Promise<string | undefined> {
   if (ctx.mode !== 'tui' || !ctx.ui.custom) return ctx.ui.select(`${title}\n${effect}\n\n${body}`, options, { signal });
-  return ctx.ui.custom<string | undefined>((tui, _theme, keys, done) => {
+  return ctx.ui.custom<string | undefined>((tui, uiTheme, keys, done) => {
     let selected = 0;
     let offset = 0;
     let pageSize = 1;
@@ -67,7 +68,9 @@ function selectReview(
           );
         }
         const heading = wrap(`${title}\n${effect}`, width);
-        const actions = options.flatMap((label, index) => wrap(`${selected === index ? '›' : ' '} ${label}`, width));
+        const actions = options.flatMap((label, index) =>
+          renderOptionCard(uiTheme, { label }, width, selected === index),
+        );
         const toggle = showSource ? 'rendered view' : 'source view';
         const hint = wrap(`↑↓ / PgUp / PgDn: scroll · r: ${toggle} · Tab: focus · Enter: choose · Esc: dismiss`, width);
         const { rows, columns } = tui.terminal;

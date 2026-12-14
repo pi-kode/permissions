@@ -156,7 +156,21 @@ const sourceEdit = { toolName: 'write', input: { path: 'source.ts', content: 'ch
 const acceptSafe = 'Approve and continue in Auto Accept';
 
 async function draft(h: Awaited<ReturnType<typeof harness>>, body = '## Objective\nVerify the project') {
-  const result = await h.call('EnterPlanMode', {});
+  const select = h.ctx.ui.select;
+  h.ctx.ui.select = async (title: string, options: string[]) => {
+    if (title.startsWith('Would you like to start a plan?')) {
+      const yes = options.find(option => option.startsWith('Yes, start a plan'));
+      assert.ok(yes, `plan start prompt should offer a Yes option: ${options.join(', ')}`);
+      return yes;
+    }
+    return select(title, options);
+  };
+  let result;
+  try {
+    result = await h.call('EnterPlanMode', {});
+  } finally {
+    h.ctx.ui.select = select;
+  }
   const { path, planId } = result.details.plan;
   await writeFile(path, body);
   return { path, planId, body };
@@ -171,6 +185,117 @@ function pendingReview(h: Awaited<ReturnType<typeof harness>>) {
   const result = h.call('ExitPlanMode', {});
   return { opened, respond, result };
 }
+
+test('agent-initiated plan entry always asks first and starts only on yes', async t => {
+  const h = await harness(install);
+  t.after(() => h.close());
+  const original = h.ctx.ui.select;
+  let prompted = 0;
+  h.ctx.ui.select = async (title: string, options: string[]) => {
+    prompted++;
+    assert.equal(title, 'Would you like to start a plan?');
+    assert.ok(options.some(option => option.startsWith('Yes, start a plan')));
+    assert.ok(options.some(option => option.startsWith('No, not now')));
+    return options.find(option => option.startsWith('No, not now'));
+  };
+  const declined = await h.call('EnterPlanMode', {});
+  assert.equal(prompted, 1);
+  assert.equal(declined.details.started, false);
+  assert.match(declined.content[0].text, /chose not to start a plan/);
+  assert.equal(h.runtime.state.mode, 'safe');
+  assert.equal(h.runtime.state.plan, undefined);
+  const tool = h.tools.get('EnterPlanMode');
+  const shown = tool.renderResult(declined, { expanded: true }, {}, { isError: false }).render(200).join('\n');
+  assert.match(shown, /chose not to start a plan/);
+  assert.doesNotMatch(shown, /Plan mode active/);
+
+  h.ctx.ui.select = async (_title: string, options: string[]) => {
+    prompted++;
+    return options.find(option => option.startsWith('Yes, start a plan'));
+  };
+  const accepted = await h.call('EnterPlanMode', {});
+  assert.ok(accepted.details.plan.path);
+  assert.equal(h.runtime.state.mode, 'plan');
+  assert.match(accepted.content[0].text, /Plan mode active/);
+  assert.equal(prompted, 2);
+  h.ctx.ui.select = async () => { throw Error('already in plan mode must not ask again'); };
+  assert.deepEqual((await h.call('EnterPlanMode', {})).details.plan, accepted.details.plan);
+  assert.equal(prompted, 2);
+  h.ctx.ui.select = original;
+
+  const unattended = await harness(install);
+  t.after(() => unattended.close());
+  unattended.ctx.hasUI = false;
+  await assert.rejects(unattended.call('EnterPlanMode', {}), /TUI or RPC UI/);
+  assert.equal(unattended.runtime.state.mode, 'safe');
+});
+
+test('TUI plan confirmation renders bordered pickable options and starts on yes', async t => {
+  const h = await harness(install);
+  t.after(() => h.close());
+  h.ctx.ui.custom = async (factory: any, config: any) => new Promise(resolve => {
+    assert.equal(config.overlay, true);
+    const matching: Record<string, string> = {
+      '\x1b[B': 'tui.select.down', '\x1b[A': 'tui.select.up', '\r': 'tui.input.submit',
+    };
+    const terminal = { rows: 24, columns: 80 };
+    const theme = { fg: (_color: string, text: string) => text, bold: (text: string) => text };
+    let finished = false;
+    const panel = factory({ terminal, requestRender() {} }, theme, {
+      matches: (data: string, key: string) => matching[data] === key,
+    }, (answer: unknown) => { finished = true; resolve(answer); });
+    const screen = () => panel.render(78).join('\n');
+    const initial = screen();
+    assert.match(initial, /Would you like to start a plan\?/);
+    assert.match(initial, /┌─+┐/);
+    assert.match(initial, /│ › Yes, start a plan/);
+    assert.match(initial, /│   No, not now/);
+    assert.match(initial, /Enter Plan mode/);
+    panel.handleInput('\x1b[B');
+    const moved = screen();
+    assert.match(moved, /│   Yes, start a plan/);
+    assert.match(moved, /│ › No, not now/);
+    panel.handleInput('\x1b[A');
+    assert.match(screen(), /│ › Yes, start a plan/);
+    panel.handleInput('\r');
+    assert.equal(finished, true);
+  });
+  const result = await h.call('EnterPlanMode', {});
+  assert.ok(result.details.plan?.path);
+  assert.equal(h.runtime.state.mode, 'plan');
+});
+
+test('AskUserQuestion renders bordered pickable options in the TUI', async t => {
+  const h = await harness(install);
+  t.after(() => h.close());
+  h.ctx.ui.custom = async (factory: any) => new Promise(resolve => {
+    const terminal = { rows: 24, columns: 80 };
+    const theme = { fg: (_color: string, text: string) => text, bold: (text: string) => text };
+    const matching: Record<string, string> = {
+      '\x1b[B': 'tui.select.down', '\r': 'tui.input.submit',
+    };
+    const panel = factory({ terminal, requestRender() {} }, theme, {
+      matches: (data: string, key: string) => matching[data] === key,
+    }, resolve);
+    const screen = panel.render(78).join('\n');
+    assert.match(screen, /Choose scope\?/);
+    assert.match(screen, /│ › Option A/);
+    assert.match(screen, /│   Option B/);
+    panel.handleInput('\x1b[B');
+    panel.handleInput('\r');
+  });
+  const result = await h.call('AskUserQuestion', {
+    questions: [{
+      question: 'Choose scope?',
+      header: 'Scope',
+      options: [
+        { label: 'Option A', description: 'First choice' },
+        { label: 'Option B', description: 'Second choice' },
+      ],
+    }],
+  });
+  assert.equal(result.details.answers['Choose scope?'], 'Option B: Second choice');
+});
 
 test('command, tool and configured startup share entry; re-entry keeps the draft but a new task gets a new one', async t => {
   const h = await harness(install);
@@ -546,8 +671,12 @@ test('terminal review renders Markdown, keeps source and actions accessible, and
       '\t': 'tui.input.tab', 'pgdown': 'tui.select.pageDown', '\r': 'tui.input.submit',
     };
     const terminal = { rows: 24, columns: 82 };
+    const theme = {
+      fg: (_color: string, text: string) => text,
+      bold: (text: string) => text,
+    };
     let completed = false;
-    const panel = factory({ terminal, requestRender() {} }, {}, {
+    const panel = factory({ terminal, requestRender() {} }, theme, {
       matches: (data: string, key: string) => matching[data] === key,
     }, (answer: string | undefined) => { completed = true; resolve(answer); });
     const render = (width = 80) => {
@@ -556,7 +685,9 @@ test('terminal review renders Markdown, keeps source and actions accessible, and
       return lines.join('\n');
     };
     const initial = render();
-    assert.ok(initial.includes('› Keep planning'));
+    assert.ok(initial.includes('┌'));
+    assert.ok(initial.includes('│ › Keep planning'));
+    assert.ok(initial.includes('│   Edit plan'));
     assert.match(initial, /Rendered · Lines/);
     assert.match(initial, /Review objective/);
     assert.match(initial, /Subsection/);
@@ -575,7 +706,7 @@ test('terminal review renders Markdown, keeps source and actions accessible, and
     panel.handleInput('r');
     terminal.columns = 62;
     assert.match(render(60), /Rendered · Lines/);
-    for (let i = 0; i < 10; i++) {
+    for (let i = 0; i < 20; i++) {
       panel.handleInput('pgdown');
       render(60);
     }
@@ -590,8 +721,8 @@ test('terminal review renders Markdown, keeps source and actions accessible, and
     assert.match(render(60), /Resize the terminal/);
     panel.handleInput('\r');
     assert.equal(completed, false, 'approval is unavailable while controls do not fit');
-    terminal.rows = 14;
-    assert.match(render(60), /› Approve and continue in Auto Accept/);
+    terminal.rows = 20;
+    assert.match(render(60), /│ › Approve and continue in Auto Accept/);
     panel.handleInput('\x1b');
     panel.dispose();
   });
