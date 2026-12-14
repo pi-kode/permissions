@@ -2,7 +2,7 @@ import type { ExtensionAPI } from '@earendil-works/pi-coding-agent';
 import { createAgentSession } from '@earendil-works/pi-coding-agent';
 import { dirname, join, resolve } from 'node:path';
 import { GovernanceRuntime } from '../runtime/governance.ts';
-import { modes } from '../runtime/config.ts';
+import { defaultPermissionMode, modeLabels, parsePermissionMode } from '../runtime/config.ts';
 import { atomicWrite, canonical, hash, humanReadable, optionalText } from '../runtime/utils.ts';
 import { decide, isPlanWrite, mayMutate, shellWords, withoutRedundantCd } from '../extensions/policy.ts';
 import { registerStopHook } from '../extensions/hooks.ts';
@@ -60,13 +60,22 @@ export function installGovernance(pi: ExtensionAPI, createSession = createAgentS
   registerAgents(r, createSession);
   registerStopHook(r);
 
-  const choices = [
-    'Auto Accept — allow non-dangerous operations and workspace reads',
-    'Ask Everything — approve every tool call',
-    'Full Access — allow all operations except explicit deny rules',
-    'Plan — source edits and shell blocked',
-  ];
-  const selectableModes = ['safe', 'ask', 'fullAccess', 'plan'] as const;
+  const selectableModes = ['auto-accept', 'ask', 'acceptEdits', 'fullAccess', 'plan'] as const;
+  const modeDescriptions = {
+    'auto-accept': 'allow workspace reads and read-only commands; ask before edits',
+    ask: 'approve every tool call',
+    acceptEdits: 'allow workspace reads and edits; ask before shell commands',
+    fullAccess: 'allow all operations except explicit deny rules',
+    plan: 'source edits and shell blocked',
+  } satisfies Record<(typeof selectableModes)[number], string>;
+  const choices = selectableModes.map(mode => `${modeLabels[mode]} — ${modeDescriptions[mode]}`);
+  const modeUsage = `Use /permissions mode ${selectableModes.join('|')}`;
+  const showPermissions = () => r.message(humanReadable({
+    mode: `${modeLabels[r.state.mode]} (${r.state.mode})`,
+    rules: r.config.permissions,
+    sessionApprovals: grants.size,
+    sessionRules: [...sessionRules],
+  }));
   type PermissionChoice =
     | { kind: 'mode'; mode: (typeof selectableModes)[number] }
     | { kind: 'rule'; ruleKind: string; rule: string };
@@ -74,7 +83,7 @@ export function installGovernance(pi: ExtensionAPI, createSession = createAgentS
   const permissionMenuItems = (): MenuItem<PermissionChoice>[] => [
     ...selectableModes.map((mode, index): MenuItem<PermissionChoice> => ({
       label: choices[index],
-      detail: mode === 'safe' ? 'default' : undefined,
+      detail: mode === (r.config.permissions.defaultMode ?? defaultPermissionMode) ? 'default' : undefined,
       searchText: `mode ${mode} ${choices[index]}`,
       value: { kind: 'mode', mode },
     })),
@@ -132,29 +141,21 @@ export function installGovernance(pi: ExtensionAPI, createSession = createAgentS
   };
 
   pi.registerCommand('permissions', {
-    description:
-      'Select Auto Accept, Ask Everything, Full Access, or Plan; /permissions mode safe|ask|fullAccess|plan; /permissions allow|ask|deny Tool',
+    description: `Select a permission mode (${selectableModes.map(mode => modeLabels[mode]).join(', ')}); ${modeUsage}; /permissions allow|ask|deny Tool`,
     handler: async (args, ctx) => {
       let [operation, ...rest] = args.trim().split(/\s+/);
       let value = rest.join(' ');
       const epoch = r.planning.generation;
       if (!operation || (operation === 'mode' && !value)) {
         if (r.state.mode === 'plan') throw Error('Use /plan to leave Plan mode, or ExitPlanMode to request approval');
-        if (!ctx.hasUI) throw Error('Use /permissions mode safe (Auto Accept), ask or fullAccess');
+        if (!ctx.hasUI) throw Error(modeUsage);
         if (ctx.mode === 'tui' && typeof ctx.ui.custom === 'function') {
           const picked = await selectSearchableMenu(ctx, 'Permissions — search modes and rules', permissionMenuItems());
           if (!picked || epoch !== r.planning.generation) return;
           if (picked.kind === 'rule') {
             ctx.ui.notify(`${picked.ruleKind} rule: ${picked.rule}`, 'info');
             await r.reload(ctx);
-            r.message(
-              humanReadable({
-                mode: r.state.mode,
-                rules: r.config.permissions,
-                sessionApprovals: grants.size,
-                sessionRules: [...sessionRules],
-              }),
-            );
+            showPermissions();
             return;
           }
           operation = 'mode';
@@ -167,16 +168,15 @@ export function installGovernance(pi: ExtensionAPI, createSession = createAgentS
         }
       }
       if (operation === 'mode') {
-        if (!modes.includes(value as any)) {
-          throw Error('Use safe, ask or fullAccess (Auto Accept is the safe default), or enter planning with /plan (legacy modes: acceptEdits, dontAsk, bypassPermissions)');
-        }
+        const mode = parsePermissionMode(value);
+        if (!mode) throw Error(`${modeUsage} (legacy modes: dontAsk, bypassPermissions)`);
         if (!r.ready || r.planning.entering) throw Error('Permission transition in progress');
-        if (value === 'plan') {
+        if (mode === 'plan') {
           if (!ctx.isIdle()) throw Error('Wait for the current operation to finish before entering plan mode');
           await r.planning.enter(ctx);
         } else {
           if (r.state.mode === 'plan') throw Error('Use /plan to leave Plan mode, or ExitPlanMode to request approval');
-          r.persist({ ...r.state, mode: value as any });
+          r.persist({ ...r.state, mode });
           grants.clear();
         }
         r.status(ctx);
@@ -197,14 +197,7 @@ export function installGovernance(pi: ExtensionAPI, createSession = createAgentS
         r.message(`Saved ${operation} rule to ${file}`);
       }
       await r.reload(ctx);
-      r.message(
-        humanReadable({
-          mode: r.state.mode,
-          rules: r.config.permissions,
-          sessionApprovals: grants.size,
-          sessionRules: [...sessionRules],
-        }),
-      );
+      showPermissions();
     },
   });
 
@@ -254,7 +247,11 @@ export function installGovernance(pi: ExtensionAPI, createSession = createAgentS
     const inputHash = hash(JSON.stringify(e.input));
     const path = input.file_path ?? input.path;
     const target = typeof path === 'string' ? await canonical(resolve(ctx.cwd, path)) : undefined;
-    const key = hash(JSON.stringify([e.toolName, inputHash, target, fingerprint, r.state.mode]));
+    // Keep persisted exact-call approvals valid across the mode ID rename.
+    const grantMode = state.mode === 'auto-accept' ? 'safe' : state.mode;
+    const grantFingerprint = r.config.permissions.defaultMode === 'auto-accept'
+      ? JSON.stringify({ ...r.config.permissions, defaultMode: 'safe' }) : fingerprint;
+    const key = hash(JSON.stringify([e.toolName, inputHash, target, grantFingerprint, grantMode]));
 
     if (decision.action === 'ask' && (r.state.mode === 'ask' || !grants.has(key))) {
       if (!ctx.hasUI) return { block: true, reason: 'Approval requires TUI/RPC UI' };

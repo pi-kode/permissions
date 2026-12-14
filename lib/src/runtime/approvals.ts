@@ -1,7 +1,7 @@
 import { getMarkdownTheme, truncateToVisualLines, type ExtensionContext } from '@earendil-works/pi-coding-agent';
 import { Markdown, matchesKey, stripTerminalSequences, truncateToWidth } from '@earendil-works/pi-tui';
 
-import type { Mode } from './config.ts';
+import { modeLabels, type Mode } from './config.ts';
 import { renderOptionCard } from './option-picker.ts';
 
 export type ReturnMode = Exclude<Mode, 'plan'>;
@@ -20,13 +20,13 @@ export type PlanReviewResponse = Pick<PlanReviewRequest, 'requestId' | 'planId' 
   | { decision: 'edit'; body: string }
 );
 
-const returnModes: Record<ReturnMode, [string, string]> = {
-  safe: ['Auto Accept', 'Workspace reads and non-dangerous read-only commands are allowed; other operations need approval.'],
-  ask: ['Ask Everything', 'Every operation subject to permission policy needs approval.'],
-  fullAccess: ['Full Access', 'Edits and shell can run without approval unless explicitly denied.'],
-  acceptEdits: ['Accept Edits', 'Workspace edits are allowed unless restricted by a rule.'],
-  dontAsk: ['Don’t Ask', 'Operations without an allow decision are denied.'],
-  bypassPermissions: ['Bypass Permissions', 'Operations not restricted by a rule can run without approval.'],
+const returnModeEffects: Record<ReturnMode, string> = {
+  'auto-accept': 'Workspace reads and selected read-only commands are allowed; other operations need approval.',
+  ask: 'Every operation subject to permission policy needs approval.',
+  fullAccess: 'Edits and shell can run without approval unless explicitly denied.',
+  acceptEdits: 'Workspace edits are allowed unless restricted by a rule.',
+  dontAsk: 'Operations without an allow decision are denied.',
+  bypassPermissions: 'Operations not restricted by a rule can run without approval.',
 };
 
 function terminalText(body: string): string {
@@ -144,7 +144,8 @@ export class Approvals {
     const dismiss = { ...identity, decision: 'dismiss' } as const;
     return this.enqueue(() => dismissOnAbort<PlanReviewResponse>(signal, dismiss, async () => {
       if (!ctx.hasUI || signal.aborted) return dismiss;
-      const [mode, effect] = returnModes[request.returnMode];
+      const mode = modeLabels[request.returnMode];
+      const effect = returnModeEffects[request.returnMode];
       const accept = `Approve and continue in ${mode}`;
       const leave = `Leave without approving (restore ${mode})`;
       const hasDraft = !!body.trim();

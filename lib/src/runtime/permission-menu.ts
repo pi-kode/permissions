@@ -28,6 +28,7 @@ export function selectSearchableMenu<T>(
     let selected = 0;
     let offset = 0;
     let cacheWidth = 0;
+    let cacheRows = 0;
     let cacheVersion = -1;
     let version = 0;
     let lines: string[] = [];
@@ -35,12 +36,14 @@ export function selectSearchableMenu<T>(
     const invalidate = () => { cacheWidth = 0; cacheVersion = -1; };
     const touch = () => { version++; invalidate(); };
     const filtered = () => filterMenuItems(items, query);
-    const pageSize = () => Math.max(1, tui.terminal.rows - 4);
+    // Leave room for the conversation and footer when replacing the composer.
+    const pageSize = () => Math.max(1, Math.min(8, tui.terminal.rows - 4));
     const resetSelection = () => { selected = 0; offset = 0; };
 
     return {
       render(width) {
-        if (cacheWidth === width && cacheVersion === version) return lines;
+        const { rows: terminalRows } = tui.terminal;
+        if (cacheWidth === width && cacheRows === terminalRows && cacheVersion === version) return lines;
         const list = filtered();
         selected = list.length ? Math.max(0, Math.min(selected, list.length - 1)) : 0;
         const visibleRows = pageSize();
@@ -58,8 +61,9 @@ export function selectSearchableMenu<T>(
           : [truncateToWidth(theme.fg('dim', 'No matching permissions'), width)];
         const range = list.length ? ` ${offset + 1}–${Math.min(offset + visibleRows, list.length)} of ${list.length}` : '';
         const hint = truncateToWidth(theme.fg('dim', `↑↓ move · PgUp/PgDn · Enter select · Esc cancel${range}`), width);
-        lines = [heading, search, ...rows, hint].slice(0, Math.max(1, tui.terminal.rows));
+        lines = [heading, search, ...rows, hint].slice(0, Math.max(1, terminalRows));
         cacheWidth = width;
+        cacheRows = terminalRows;
         cacheVersion = version;
         return lines;
       },
@@ -103,8 +107,7 @@ export function selectSearchableMenu<T>(
       invalidate,
     };
   }, {
-    overlay: true,
-    overlayOptions: { width: '100%', maxHeight: '100%', margin: { left: 1, right: 1 } },
+    overlay: false,
     blocked: { kind: 'question', message: title },
   });
 }

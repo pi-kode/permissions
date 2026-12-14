@@ -10,13 +10,14 @@ import { decide, shellWords, withoutRedundantCd } from '../lib/src/extensions/po
 import install from '../lib/src/features/permissions.ts';
 import { loadConfig } from '../lib/src/runtime/config.ts';
 import { initialState, restoreState } from '../lib/src/runtime/governance.ts';
+import { hash } from '../lib/src/runtime/utils.ts';
 import { harness } from './helper.ts';
 
 const config: any = { permissions: { allow: ['Bash(npm test:*)'], ask: [], deny: [] }, hooks: {} };
 
 test('shell prefix grammar accepts simple arguments and rejects compound/expansion escapes', async () => {
   assert.deepEqual(shellWords(`npm test 'literal value'`), ['npm', 'test', 'literal value']);
-  assert.equal((await decide('Bash', { command: 'npm test -- --run' }, 'safe', config, '/tmp')).action, 'allow');
+  assert.equal((await decide('Bash', { command: 'npm test -- --run' }, 'auto-accept', config, '/tmp')).action, 'allow');
   for (const command of [
     'npm test; touch x',
     'npm test && sh',
@@ -26,7 +27,7 @@ test('shell prefix grammar accepts simple arguments and rejects compound/expansi
     'npm test\nsh',
     'env npm test',
   ]) {
-    assert.equal((await decide('Bash', { command }, 'safe', config, '/tmp')).action, 'ask', command);
+    assert.equal((await decide('Bash', { command }, 'auto-accept', config, '/tmp')).action, 'ask', command);
   }
 });
 
@@ -48,14 +49,30 @@ test('native approvals bind session grants to exact inputs and current policy', 
   assert.equal((await h.emit('tool_call', { ...call, input: { command: 'echo two' } }))[0].block, true);
 });
 
+test('auto-accept restores exact-call grants created under the old safe ID', async t => {
+  const h = await harness(install);
+  t.after(() => h.close());
+  const call = { toolName: 'bash', input: { command: 'echo one' } };
+  const rules = { allow: [], ask: [], deny: [] };
+  h.runtime.config.permissions = { ...rules, defaultMode: 'auto-accept' };
+  const legacyFingerprint = JSON.stringify({ ...rules, defaultMode: 'safe' });
+  const key = hash(JSON.stringify([call.toolName, hash(JSON.stringify(call.input)), undefined, legacyFingerprint, 'safe']));
+  h.pi.appendEntry('code-compat:state', { version: 1, mode: 'safe' });
+  h.pi.appendEntry('pk:permission-grant', { key });
+  await h.emit('session_start');
+  h.ctx.hasUI = false;
+  assert.equal((await h.emit('tool_call', call))[0], undefined);
+  assert.equal((await h.emit('tool_call', { ...call, input: { command: 'echo two' } }))[0].block, true);
+});
+
 test('selectable modes enforce safe defaults, per-call approval and full access', async () => {
   const c: any = { permissions: { allow: ['Bash'], ask: ['Write'], deny: ['Edit'] } };
-  assert.equal((await decide('Read', { file_path: '/tmp/example' }, 'safe', c, '/tmp')).action, 'allow');
-  assert.equal((await decide('Write', { file_path: '/tmp/example' }, 'safe', config, '/tmp')).action, 'ask');
+  assert.equal((await decide('Read', { file_path: '/tmp/example' }, 'auto-accept', c, '/tmp')).action, 'allow');
+  assert.equal((await decide('Write', { file_path: '/tmp/example' }, 'auto-accept', config, '/tmp')).action, 'ask');
   assert.equal((await decide('Bash', { command: 'echo hi' }, 'ask', c, '/tmp')).action, 'ask');
   assert.equal((await decide('Read', {}, 'ask', c, '/tmp')).action, 'ask');
   assert.equal((await decide('Write', {}, 'fullAccess', c, '/tmp')).action, 'allow');
-  for (const mode of ['safe', 'ask', 'fullAccess'] as const) {
+  for (const mode of ['auto-accept', 'ask', 'fullAccess'] as const) {
     assert.equal((await decide('Edit', {}, mode, c, '/tmp')).action, 'deny');
   }
 });
@@ -75,15 +92,50 @@ test('mode picker persists selection and Ask Everything never reuses grants', as
   await assert.rejects(h.commands.get('permissions').handler('mode fullAccess', h.ctx), /ExitPlanMode/);
 });
 
+test('Accept Edits is selectable and honors workspace boundaries and explicit rules', async t => {
+  const h = await harness(install);
+  t.after(() => h.close());
+  const messages: string[] = [];
+  h.pi.sendMessage = ({ content }: { content: string }) => messages.push(content);
+  const command = h.commands.get('permissions');
+  await command.handler('status', h.ctx);
+  assert.match(messages.at(-1)!, /^mode: Auto Accept \(auto-accept\)$/m);
+  h.answers.push('Accept Edits — allow workspace reads and edits; ask before shell commands');
+  await command.handler('', h.ctx);
+  assert.equal(restoreState(h.entries).mode, 'acceptEdits');
+  assert.match(messages.at(-1)!, /^mode: Accept Edits \(acceptEdits\)/);
+
+  const outside = await mkdtemp(join(tmpdir(), 'pi-outside-'));
+  t.after(() => rm(outside, { recursive: true, force: true }));
+  await symlink(outside, join(h.root, 'outside'));
+  h.ctx.hasUI = false;
+  h.runtime.config.permissions.allow = ['Bash(npm test)'];
+  h.runtime.config.permissions.ask = ['Edit(review.ts)'];
+  h.runtime.config.permissions.deny = ['Write(blocked.ts)'];
+  const call = async (toolName: string, input: object) => (await h.emit('tool_call', { toolName, input }))[0];
+  assert.equal(await call('read', { path: 'source.ts' }), undefined);
+  assert.equal(await call('write', { path: 'new.ts' }), undefined);
+  assert.equal(await call('edit', { path: 'source.ts' }), undefined);
+  assert.equal(await call('NotebookEdit', { notebook_path: 'example.ipynb' }), undefined);
+  assert.equal(await call('bash', { command: 'npm test' }), undefined);
+  for (const [toolName, input] of [
+    ['write', { path: 'outside/new.ts' }],
+    ['edit', { path: 'review.ts' }],
+    ['bash', { command: 'git status' }],
+    ['bash', { command: 'npm test; echo extra' }],
+  ] as const) assert.match((await call(toolName, input)).reason, /Approval requires TUI\/RPC UI/);
+  assert.match((await call('write', { path: 'blocked.ts' })).reason, /^deny rule:/);
+});
+
 test('a redundant cd into the working directory matches rules like the bare command', async () => {
   assert.equal(withoutRedundantCd('cd /tmp && npm test -- --run', '/tmp'), 'npm test -- --run');
   assert.equal(withoutRedundantCd('cd /tmp/../tmp && npm test', '/tmp'), 'npm test');
   assert.equal(withoutRedundantCd('cd /tmp/sub && npm test', '/tmp'), undefined);
   assert.equal(withoutRedundantCd('cd "$PWD" && npm test', '/tmp'), undefined);
-  assert.equal((await decide('Bash', { command: 'cd /tmp && npm test -- --run' }, 'safe', config, '/tmp')).action, 'allow');
+  assert.equal((await decide('Bash', { command: 'cd /tmp && npm test -- --run' }, 'auto-accept', config, '/tmp')).action, 'allow');
   const denyConfig: any = { permissions: { allow: [], ask: [], deny: ['Bash(rm -rf:*)'] }, hooks: {} };
-  assert.equal((await decide('Bash', { command: 'cd /tmp && rm -rf x' }, 'safe', denyConfig, '/tmp')).action, 'deny');
-  assert.equal((await decide('Bash', { command: 'cd /tmp && npm test; touch x' }, 'safe', config, '/tmp')).action, 'ask');
+  assert.equal((await decide('Bash', { command: 'cd /tmp && rm -rf x' }, 'auto-accept', denyConfig, '/tmp')).action, 'deny');
+  assert.equal((await decide('Bash', { command: 'cd /tmp && npm test; touch x' }, 'auto-accept', config, '/tmp')).action, 'ask');
 });
 
 test('session wildcards ignore a redundant cd prefix', async t => {
@@ -109,8 +161,8 @@ test('wildcard session rules approve matching prefixes without touching policy f
   assert.equal((await h.emit('tool_call', { toolName: 'bash', input: { command: 'rm -rf x' } }))[0].block, true);
 });
 
-test('initial mode is safe, legacy default mode is normalized on restore and rejected as an explicit mode', async t => {
-  assert.equal(initialState().mode, 'safe');
+test('auto-accept is the canonical default and legacy modes restore compatibly', async t => {
+  assert.equal(initialState().mode, 'auto-accept');
   assert.equal(
     restoreState([
       {
@@ -119,22 +171,25 @@ test('initial mode is safe, legacy default mode is normalized on restore and rej
         data: { version: 1, mode: 'default', plan: { path: '/tmp/plan.md', previousMode: 'default', status: 'draft' } },
       },
     ]).mode,
-    'safe',
+    'auto-accept',
   );
   assert.equal(
     restoreState([
       {
         type: 'custom',
         customType: 'code-compat:state',
-        data: { version: 1, mode: 'plan', plan: { path: '/tmp/plan.md', previousMode: 'default', status: 'draft' } },
+        data: { version: 1, mode: 'plan', plan: { path: '/tmp/plan.md', previousMode: 'safe', status: 'draft' } },
       },
     ]).plan?.previousMode,
-    'safe',
+    'auto-accept',
   );
   const h = await harness(install);
   t.after(() => h.close());
-  assert.equal(h.runtime.state.mode, 'safe');
-  await assert.rejects(h.commands.get('permissions').handler('mode default', h.ctx), /Use safe, ask or fullAccess/);
+  assert.equal(h.runtime.state.mode, 'auto-accept');
+  await assert.rejects(h.commands.get('permissions').handler('mode default', h.ctx), /Use \/permissions mode auto-accept\|ask\|acceptEdits\|fullAccess\|plan/);
+  await h.commands.get('permissions').handler('mode safe', h.ctx);
+  assert.equal(h.entries.at(-1).data.mode, 'auto-accept');
+  assert.equal(restoreState([{ ...h.entries.at(-1), data: { version: 1, mode: 'safe' } }]).mode, 'auto-accept');
 });
 
 test('permissions load from and save to .pi directory instead of .claude', async t => {
@@ -150,6 +205,10 @@ test('permissions load from and save to .pi directory instead of .claude', async
   const loaded = await loadConfig(h.root, true, home);
   assert.equal(loaded.permissions.defaultMode, 'ask');
   assert.deepEqual(loaded.permissions.allow, ['Bash(ls:*)']);
+  for (const defaultMode of ['safe', 'auto-accept']) {
+    await writeFile(join(home, '.pi/settings.json'), JSON.stringify({ permissions: { defaultMode } }));
+    assert.equal((await loadConfig(h.root, true, home)).permissions.defaultMode, 'auto-accept');
+  }
 });
 
 const sourceEdit = { toolName: 'write', input: { path: 'source.ts', content: 'changed' } };
@@ -202,7 +261,7 @@ test('agent-initiated plan entry always asks first and starts only on yes', asyn
   assert.equal(prompted, 1);
   assert.equal(declined.details.started, false);
   assert.match(declined.content[0].text, /chose not to start a plan/);
-  assert.equal(h.runtime.state.mode, 'safe');
+  assert.equal(h.runtime.state.mode, 'auto-accept');
   assert.equal(h.runtime.state.plan, undefined);
   const tool = h.tools.get('EnterPlanMode');
   const shown = tool.renderResult(declined, { expanded: true }, {}, { isError: false }).render(200).join('\n');
@@ -227,14 +286,14 @@ test('agent-initiated plan entry always asks first and starts only on yes', asyn
   t.after(() => unattended.close());
   unattended.ctx.hasUI = false;
   await assert.rejects(unattended.call('EnterPlanMode', {}), /TUI or RPC UI/);
-  assert.equal(unattended.runtime.state.mode, 'safe');
+  assert.equal(unattended.runtime.state.mode, 'auto-accept');
 });
 
-test('TUI plan confirmation renders bordered pickable options and starts on yes', async t => {
+test('TUI plan confirmation renders inline bordered options and starts on yes', async t => {
   const h = await harness(install);
   t.after(() => h.close());
   h.ctx.ui.custom = async (factory: any, config: any) => new Promise(resolve => {
-    assert.equal(config.overlay, true);
+    assert.equal(config.overlay, false);
     const matching: Record<string, string> = {
       '\x1b[B': 'tui.select.down', '\x1b[A': 'tui.select.up', '\r': 'tui.input.submit',
     };
@@ -265,10 +324,11 @@ test('TUI plan confirmation renders bordered pickable options and starts on yes'
   assert.equal(h.runtime.state.mode, 'plan');
 });
 
-test('AskUserQuestion renders bordered pickable options in the TUI', async t => {
+test('AskUserQuestion renders inline bordered options in the TUI', async t => {
   const h = await harness(install);
   t.after(() => h.close());
-  h.ctx.ui.custom = async (factory: any) => new Promise(resolve => {
+  h.ctx.ui.custom = async (factory: any, config: any) => new Promise(resolve => {
+    assert.equal(config.overlay, false);
     const terminal = { rows: 24, columns: 80 };
     const theme = { fg: (_color: string, text: string) => text, bold: (text: string) => text };
     const matching: Record<string, string> = {
@@ -303,7 +363,7 @@ test('command, tool and configured startup share entry; re-entry keeps the draft
   h.runtime.config.permissions.defaultMode = 'plan';
   await h.emit('session_start');
   const first = h.runtime.state.plan;
-  assert.equal(first.previousMode, 'safe');
+  assert.equal(first.previousMode, 'auto-accept');
   assert.ok(first.planId);
   assert.equal(h.runtime.state.mode, 'plan');
   await h.commands.get('plan').handler('', h.ctx);
@@ -359,7 +419,7 @@ test('/plan approves the reviewed revision without starting a turn', async t => 
   h.pi.sendMessage = (...args: any[]) => messages.push(args);
   h.answers.push(acceptSafe);
   await h.commands.get('plan').handler('', h.ctx);
-  assert.equal(h.runtime.state.mode, 'safe');
+  assert.equal(h.runtime.state.mode, 'auto-accept');
   assert.equal(h.runtime.state.plan.status, 'approved');
   assert.equal(await readFile(h.runtime.state.plan.approvedRevision.path, 'utf8'), body);
   assert.equal(await readFile(path, 'utf8'), body);
@@ -420,7 +480,7 @@ test('/plan can leave before a draft is written but ignores late answers after a
   assert.equal(h.runtime.state.mode, 'plan');
   h.ctx.ui.select = async () => leave;
   await command.handler('', h.ctx);
-  assert.equal(h.runtime.state.mode, 'safe');
+  assert.equal(h.runtime.state.mode, 'auto-accept');
   assert.equal(h.runtime.state.plan.approvedRevision, undefined);
   await assert.rejects(readFile(h.runtime.state.plan.path), { code: 'ENOENT' });
 });
@@ -442,7 +502,7 @@ test('legacy drafts migrate and tree navigation isolates inherited draft writes'
   await mkdir(join(h.runtime.store, 'plans'), { recursive: true });
   await writeFile(legacy, 'legacy draft');
   h.pi.appendEntry('code-compat:state', {
-    version: 1, mode: 'plan', plan: { path: await realpath(legacy), status: 'rejected', previousMode: 'safe' },
+    version: 1, mode: 'plan', plan: { path: await realpath(legacy), status: 'rejected', previousMode: 'auto-accept' },
   });
   await h.emit('session_start');
   const original = h.runtime.state.plan;
@@ -509,7 +569,7 @@ test('entry and review wait for in-flight writes and entry rejects running backg
   const job = join(jobs, `${randomUUID()}.json`);
   await writeFile(job, JSON.stringify({ status: 'running' }));
   await assert.rejects(h.call('EnterPlanMode', {}), /background job/);
-  assert.equal(h.runtime.state.mode, 'safe');
+  assert.equal(h.runtime.state.mode, 'auto-accept');
   await writeFile(job, JSON.stringify({ status: 'completed' }));
   const { path } = await draft(h);
   const edit = { toolName: 'Edit', toolCallId: 'draft', input: { file_path: path } };
@@ -550,7 +610,7 @@ test('feedback and editor changes require fresh approval; Auto Accept resumes wi
   assert.equal(await readFile(path, 'utf8'), body);
   h.ctx.ui.select = async (title: string, options: string[]) => {
     assert.ok(title.includes(body));
-    assert.ok(title.includes('Workspace reads and non-dangerous read-only commands are allowed; other operations need approval.'));
+    assert.ok(title.includes('Workspace reads and selected read-only commands are allowed; other operations need approval.'));
     assert.equal(options[0], 'Keep planning');
     return acceptSafe;
   };
@@ -558,7 +618,7 @@ test('feedback and editor changes require fresh approval; Auto Accept resumes wi
   assert.equal(result.details.approved, true);
   assert.ok(result.content[0].text.endsWith(body));
   const approved = h.runtime.state.plan.approvedRevision;
-  assert.equal(h.entries.at(-1).data.mode, 'safe');
+  assert.equal(h.entries.at(-1).data.mode, 'auto-accept');
   assert.deepEqual(h.entries.at(-1).data.plan.approvedRevision, approved);
   await writeFile(path, 'Unreviewed');
   assert.equal(await readFile(approved.path, 'utf8'), body);
@@ -743,7 +803,7 @@ test('Auto Accept approves non-dangerous shell reads and rejects escapes', async
   await symlink(join(outside, 'secret.txt'), join(h.root, 'outside-link.txt'));
   await symlink(outside, join(h.root, 'outside-dir'));
   const c: any = { permissions: { allow: [], ask: [], deny: [] }, hooks: {} };
-  const action = async (command: string) => (await decide('Bash', { command }, 'safe', c, h.root)).action;
+  const action = async (command: string) => (await decide('Bash', { command }, 'auto-accept', c, h.root)).action;
   for (const safe of [
     'ls', 'ls -la', 'ls src', 'cat README.md', 'cat -n README.md', 'head -n 5 README.md',
     'tail -n 20 README.md', 'wc -l README.md', 'pwd', 'git status', 'git diff', 'git diff --stat',
@@ -762,19 +822,58 @@ test('Auto Accept approves non-dangerous shell reads and rejects escapes', async
   ]) assert.equal(await action(unsafe), 'ask', unsafe);
 });
 
+test('selecting Auto Accept skips prompts for workspace reads and routine Git status calls', async t => {
+  const h = await harness(install);
+  t.after(() => h.close());
+  const outside = await mkdtemp(join(tmpdir(), 'pi-outside-'));
+  t.after(() => rm(outside, { recursive: true, force: true }));
+  await mkdir(join(h.root, 'nested repo'));
+  await writeFile(join(h.root, 'README.md'), 'hello');
+  await writeFile(join(outside, 'outside.txt'), 'outside');
+  await symlink(outside, join(h.root, 'outside-link'));
+  await h.commands.get('permissions').handler('mode ask', h.ctx);
+  await h.commands.get('permissions').handler('mode auto-accept', h.ctx);
+  const prompts: string[] = [];
+  h.ctx.ui.select = async (title: string) => { prompts.push(title); return 'Deny'; };
+  const call = async (toolName: string, input: object) => (await h.emit('tool_call', { toolName, input }))[0];
+  for (const [toolName, input] of [
+    ['read', { path: 'README.md' }], ['Read', { file_path: join(h.root, 'README.md') }],
+    ['bash', { command: 'git status' }], ['Bash', { command: 'git status --short' }],
+    ['Bash', { command: `git -C '${h.root}' status --short` }],
+    ['Bash', { command: "git --no-pager -C 'nested repo' status --short" }],
+  ] as const) assert.equal(await call(toolName, input), undefined, JSON.stringify(input));
+  assert.deepEqual(prompts, []);
+
+  assert.equal((await call('Read', { file_path: join(h.root, 'outside-link', 'outside.txt') })).block, true);
+  assert.match(prompts.at(-1)!, /outside the workspace/);
+  for (const command of [
+    'git -C outside-link status', 'git -C .. status', `git -C '${outside}' status`, 'git -C . push',
+    'git -C . status; git push', 'git --no-pager -c core.pager=less status',
+  ]) assert.equal((await call('Bash', { command })).block, true, command);
+
+  h.runtime.config.permissions.ask = ['Bash(git status)'];
+  assert.equal((await call('Bash', { command: 'git --no-pager -C . status' })).block, true);
+  assert.match(prompts.at(-1)!, /ask rule: Bash\(git status\)/);
+  h.runtime.config.permissions.deny = ['Bash(git status:*)'];
+  assert.match((await call('bash', { command: 'git -C . status --short' })).reason, /^deny rule:/);
+  h.runtime.config.permissions = { allow: ['Bash(git status:*)'], ask: [], deny: [] };
+  assert.equal(await call('Bash', { command: 'git status --short' }), undefined);
+  assert.equal((await call('Bash', { command: 'git -C outside-link status' })).block, true);
+});
+
 test('Auto Accept never overrides ask/deny rules and Ask Everything still asks for safe commands', async () => {
   const c: any = { permissions: { allow: [], ask: [], deny: ['Bash(git status)'] }, hooks: {} };
   assert.equal((await decide('Bash', { command: 'ls' }, 'ask', c, '/tmp')).action, 'ask');
   assert.equal((await decide('Bash', { command: 'ls' }, 'fullAccess', c, '/tmp')).action, 'allow');
   assert.equal((await decide('Bash', { command: 'ls' }, 'plan', c, '/tmp')).action, 'deny');
-  assert.equal((await decide('Bash', { command: 'git status' }, 'safe', c, '/tmp')).action, 'deny');
+  assert.equal((await decide('Bash', { command: 'git status' }, 'auto-accept', c, '/tmp')).action, 'deny');
   const askRule: any = { permissions: { allow: [], ask: ['Bash(ls:*)'], deny: [] }, hooks: {} };
-  assert.equal((await decide('Bash', { command: 'ls -la' }, 'safe', askRule, '/tmp')).action, 'ask');
+  assert.equal((await decide('Bash', { command: 'ls -la' }, 'auto-accept', askRule, '/tmp')).action, 'ask');
   const allowRule: any = { permissions: { allow: ['Bash(npm test:*)'], ask: [], deny: [] }, hooks: {} };
-  assert.equal((await decide('Bash', { command: 'npm test' }, 'safe', allowRule, '/tmp')).action, 'allow');
+  assert.equal((await decide('Bash', { command: 'npm test' }, 'auto-accept', allowRule, '/tmp')).action, 'allow');
 });
 
-test('/permissions searchable menu filters modes and rules, selects modes and inspects rules', async t => {
+test('/permissions inline searchable menu filters modes and rules, selects modes and inspects rules', async t => {
   const h = await harness(install);
   t.after(() => h.close());
   h.runtime.config.permissions.allow = ['Bash(npm test:*)'];
@@ -784,13 +883,14 @@ test('/permissions searchable menu filters modes and rules, selects modes and in
   const push = (panel: any, text: string) => { for (const ch of text) panel.handleInput(ch); };
   const matching: Record<string, string> = { '\x1b[B': 'tui.select.down', '\x1b[A': 'tui.select.up' };
   h.ctx.ui.custom = async (factory: any, config: any) => new Promise(resolve => {
-    assert.equal(config.overlay, true);
+    assert.equal(config.overlay, false);
     const terminal = { rows: 24, columns: 100 };
     const keys = { matches: (data: string, key: string) => matching[data] === key };
     const panel = factory({ terminal, requestRender() {} }, { fg: (_c: string, s: string) => s }, keys, resolve);
     const initial = panel.render(100).join('\n');
-    assert.match(initial, /Auto Accept/);
+    assert.match(initial, /Auto Accept — allow workspace reads and read-only commands; ask before edits/);
     assert.match(initial, /default/);
+    assert.match(initial, /Accept Edits/);
     assert.match(initial, /allow: Bash\(npm test:\*\)/);
     assert.match(initial, /deny: Bash\(rm -rf:\*\)/);
     panel.handleInput('\x1b[B');
@@ -815,7 +915,7 @@ test('/permissions searchable menu filters modes and rules, selects modes and in
   h2.answers.push('Allow Bash(echo:*) for session');
   await h2.emit('tool_call', { toolName: 'bash', input: { command: 'echo hello' } });
   h2.ctx.ui.custom = async (factory: any, config: any) => new Promise(resolve => {
-    assert.equal(config.overlay, true);
+    assert.equal(config.overlay, false);
     const terminal = { rows: 8, columns: 80 };
     const panel = factory({ terminal, requestRender() {} }, { fg: (_c: string, s: string) => s }, { matches: () => false }, resolve);
     push(panel, 'src');
@@ -828,15 +928,23 @@ test('/permissions searchable menu filters modes and rules, selects modes and in
     panel.handleInput('\r');
   });
   await h2.commands.get('permissions').handler('', h2.ctx);
-  assert.equal(h2.runtime.state.mode, 'safe');
+  assert.equal(h2.runtime.state.mode, 'auto-accept');
   assert.ok(notices2.some(message => message === 'session allow rule: Bash(echo:*)'));
 
   const h3 = await harness(install);
   t.after(() => h3.close());
   await h3.commands.get('permissions').handler('mode fullAccess', h3.ctx);
+  h3.runtime.config.permissions.allow = Array.from({ length: 20 }, (_, i) => `Read(file-${i})`);
   h3.ctx.ui.custom = async (factory: any) => new Promise(resolve => {
-    const terminal = { rows: 5, columns: 40 };
-    const panel = factory({ terminal, requestRender() {} }, { fg: (_c: string, s: string) => s }, { matches: () => false }, resolve);
+    const terminal = { rows: 24, columns: 40 };
+    const keys = { matches: (data: string, key: string) => data === 'pgdn' && key === 'tui.select.pageDown' };
+    const panel = factory({ terminal, requestRender() {} }, { fg: (_c: string, s: string) => s }, keys, resolve);
+    assert.equal(panel.render(40).length, 11, 'the inline menu caps its visible items');
+    panel.handleInput('pgdn');
+    assert.match(panel.render(40).join('\n'), /› allow: Read\(file-3\)/);
+    terminal.rows = 5;
+    assert.match(panel.render(40).join('\n'), /› allow: Read\(file-3\)/);
+    assert.equal(panel.render(40).length, 4, 'height-only resize shrinks the list');
     push(panel, 'no-such-permission');
     const empty = panel.render(40);
     assert.ok(empty.length <= 5);

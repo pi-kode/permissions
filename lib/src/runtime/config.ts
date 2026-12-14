@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { optionalText } from './utils.ts';
 
 export type Mode =
-  | 'safe'
+  | 'auto-accept'
   | 'ask'
   | 'fullAccess'
   | 'acceptEdits'
@@ -12,7 +12,7 @@ export type Mode =
   | 'bypassPermissions';
 
 export const modes: Mode[] = [
-  'safe',
+  'auto-accept',
   'ask',
   'fullAccess',
   'acceptEdits',
@@ -20,6 +20,22 @@ export const modes: Mode[] = [
   'dontAsk',
   'bypassPermissions',
 ];
+
+export const modeLabels: Record<Mode, string> = {
+  'auto-accept': 'Auto Accept',
+  ask: 'Ask Everything',
+  fullAccess: 'Full Access',
+  acceptEdits: 'Accept Edits',
+  plan: 'Plan',
+  dontAsk: 'Don’t Ask',
+  bypassPermissions: 'Bypass Permissions',
+};
+
+export const defaultPermissionMode = 'auto-accept';
+
+export function parsePermissionMode(value: unknown): Mode | undefined {
+  return value === 'safe' ? defaultPermissionMode : modes.find(mode => mode === value);
+}
 
 export interface HookGroup {
   matcher?: string;
@@ -66,8 +82,9 @@ export async function loadConfig(cwd: string, trusted: boolean, home = homedir()
           result.permissions[kind] = [...new Set([...result.permissions[kind], ...p[kind]])];
         }
         if (p.defaultMode !== undefined) {
-          if (!modes.includes(p.defaultMode)) throw new Error(`Unsupported permission mode: ${p.defaultMode}`);
-          result.permissions.defaultMode = p.defaultMode;
+          const mode = parsePermissionMode(p.defaultMode);
+          if (!mode) throw new Error(`Unsupported permission mode: ${p.defaultMode}`);
+          result.permissions.defaultMode = mode;
         }
         for (const name of Object.keys(p)) {
           if (!['allow', 'ask', 'deny', 'defaultMode'].includes(name)) {

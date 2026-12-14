@@ -76,6 +76,7 @@ export async function decide(
       return { action: 'allow', reason: 'Read designated plan artifact' };
     }
     if (within(await canonical(cwd), target)) return { action: 'allow', reason: 'Read inside workspace' };
+    if (mode === 'auto-accept') return { action: 'ask', reason: 'Read target resolves outside the workspace' };
   }
   if (readAgent) return { action: 'allow', reason: 'Read-only child context' };
   if (workflow.has(name)) return { action: 'allow', reason: 'Workflow operation; approvals are enforced by its state machine' };
@@ -86,8 +87,8 @@ export async function decide(
   ) {
     return { action: 'allow', reason: 'Allowed file edit in current mode' };
   }
-  if (mode === 'safe' && (name === 'Bash' || name === 'bash') && await isSafeShellCommand(String(input.command ?? ''), cwd)) {
-    return { action: 'allow', reason: 'Auto Accept: non-dangerous read-only command' };
+  if (mode === 'auto-accept' && (name === 'Bash' || name === 'bash') && await isSafeShellCommand(String(input.command ?? ''), cwd)) {
+    return { action: 'allow', reason: 'Auto Accept: selected read-only command' };
   }
   if (mode === 'dontAsk') return { action: 'deny', reason: 'dontAsk denies operations without an allow decision' };
   return { action: 'ask', reason: 'Operation needs explicit approval' };
@@ -115,17 +116,24 @@ export async function matchesRule(
   }
   if (name === 'Bash' || name === 'bash') {
     const variants = commandVariants(String(input.command ?? ''), cwd);
+    if (!pattern.endsWith(':*') && (pattern.includes('*') || pattern.includes(':'))) return kind !== 'allow';
+    const parsed = variants.map(shellWords);
+    // Recognize harmless Git prefixes for restrictive rules without widening explicit allow rules.
+    const normalized = kind === 'allow' ? [] : parsed.flatMap(words => {
+      if (!words) return [];
+      const git = gitInvocation(words);
+      return git && git.words.length < words.length ? [git.words] : [];
+    });
     if (pattern.endsWith(':*')) {
       const prefix = shellWords(pattern.slice(0, -2));
-      if (!prefix) return kind !== 'allow';
-      const parsed = variants.map(command => shellWords(command));
-      if (!parsed.some(tokens => tokens)) return kind !== 'allow';
-      return parsed.some(
+      if (!prefix || !parsed.some(tokens => tokens)) return kind !== 'allow';
+      return [...parsed, ...normalized].some(
         tokens => !!tokens && tokens.length >= prefix.length && prefix.every((word, index) => tokens[index] === word),
       );
     }
-    if (pattern.includes('*') || pattern.includes(':')) return kind !== 'allow';
-    return variants.includes(pattern);
+    if (variants.includes(pattern)) return true;
+    const exact = normalized.length ? shellWords(pattern) : undefined;
+    return !!exact && normalized.some(tokens => tokens.length === exact.length && tokens.every((word, index) => word === exact[index]));
   }
   return kind !== 'allow';
 }
@@ -305,6 +313,23 @@ function safeGitBranch(args: string[]): boolean {
   return args.every(arg => /^(?:-a|--all|-r|--remotes|-v|-vv|--verbose|-l|--list|--show-current|--no-color|-i|--ignore-case|--no-abbrev|--color(?:=.*)?|--abbrev(?:=.*)?|--sort=.*|--format=.*)$/.test(arg));
 }
 
+function gitInvocation(words: string[]): { words: string[]; directory?: string } | undefined {
+  if (words[0] !== 'git') return;
+  let index = 1;
+  let noPager = false;
+  let directory: string | undefined;
+  while (index < words.length) {
+    if (!noPager && words[index] === '--no-pager') {
+      noPager = true;
+      index++;
+    } else if (directory === undefined && words[index] === '-C' && words[index + 1]) {
+      directory = words[index + 1];
+      index += 2;
+    } else break;
+  }
+  return { words: ['git', ...words.slice(index)], directory };
+}
+
 async function safeGit(args: string[], cwd: string, cwdCanonical: string): Promise<boolean> {
   const subcommand = args[0];
   if (!subcommand || subcommand.startsWith('-')) return false;
@@ -349,8 +374,15 @@ export async function isSafeShellCommand(command: string, cwd: string): Promise<
       return safeHeadOrTail(args, cwd, cwdCanonical);
     case 'pwd':
       return args.every(arg => /^-[LP]+$/.test(arg));
-    case 'git':
-      return safeGit(args, cwd, cwdCanonical);
+    case 'git': {
+      const git = gitInvocation(words);
+      if (!git) return false;
+      if (git.directory === undefined) return safeGit(git.words.slice(1), cwd, cwdCanonical);
+      // Only status may change directories, and only to a path inside the workspace.
+      if (git.words[1] !== 'status' || git.directory.split(/[\\/]/).includes('..') ||
+          !(await safePathToken(git.directory, cwd, cwdCanonical, false))) return false;
+      return safeGit(git.words.slice(1), resolve(cwd, git.directory), cwdCanonical);
+    }
     default:
       return false;
   }

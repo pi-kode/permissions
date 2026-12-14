@@ -121,7 +121,7 @@ export class Planning {
         if (bytes) await atomicWrite(path, bytes);
       }
       if (epoch !== this.epoch || state !== r.state) throw Error('Session changed during plan entry');
-      const previousMode = current?.previousMode ?? (state.mode === 'plan' ? 'safe' : state.mode);
+      const previousMode = current?.previousMode ?? (state.mode === 'plan' ? 'auto-accept' : state.mode);
       const plan: PlanState = {
         planId, path, previousMode, status: 'draft', task: current?.task ?? task,
       };

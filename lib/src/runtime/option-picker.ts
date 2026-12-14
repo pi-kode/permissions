@@ -166,8 +166,7 @@ export async function selectOption<T>(
       },
     };
   }, {
-    overlay: true,
-    overlayOptions: { width: '100%', maxHeight: '100%', margin: { left: 1, right: 1 } },
+    overlay: false,
     blocked: { kind: 'question', message: title },
   });
 }

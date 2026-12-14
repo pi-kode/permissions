@@ -4,7 +4,7 @@ import { Check } from 'typebox/value';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { Approvals } from './approvals.ts';
-import { loadConfig, modes, type Mode, type Settings } from './config.ts';
+import { defaultPermissionMode, loadConfig, modeLabels, parsePermissionMode, type Mode, type Settings } from './config.ts';
 import type { ReturnMode } from './approvals.ts';
 import type { CompatEvent, HookOutcome } from './events.ts';
 import { Planning } from '../extensions/planning.ts';
@@ -28,21 +28,7 @@ export interface GovernanceState {
   plan?: PlanState;
 }
 
-const modeLabels: Record<Mode, string> = {
-  safe: 'Auto Accept',
-  ask: 'Ask Everything',
-  fullAccess: 'Full Access',
-  acceptEdits: 'Accept Edits',
-  plan: 'Plan',
-  dontAsk: 'Don’t Ask',
-  bypassPermissions: 'Bypass Permissions',
-};
-
-export const initialState = (): GovernanceState => ({ version: 1, mode: 'safe' });
-
-function normalizeMode(mode: unknown): Mode {
-  return modes.includes(mode as Mode) ? mode as Mode : 'safe';
-}
+export const initialState = (): GovernanceState => ({ version: 1, mode: defaultPermissionMode });
 
 export function restoreState(entries: readonly any[]): GovernanceState {
   let state = initialState();
@@ -50,8 +36,8 @@ export function restoreState(entries: readonly any[]): GovernanceState {
     if (entry.type === 'custom' && entry.customType === 'code-compat:state' && entry.data?.version === 1) {
       const plan = entry.data.plan ? structuredClone(entry.data.plan) : undefined;
       if (plan) {
-        const previous = normalizeMode(plan.previousMode);
-        plan.previousMode = previous === 'plan' ? 'safe' : previous;
+        const previous = parsePermissionMode(plan.previousMode);
+        plan.previousMode = !previous || previous === 'plan' ? defaultPermissionMode : previous;
         if (entry.data.mode === 'plan') {
           plan.status = 'draft';
           delete plan.approvedHash;
@@ -60,7 +46,7 @@ export function restoreState(entries: readonly any[]): GovernanceState {
       }
       state = {
         version: 1,
-        mode: normalizeMode(entry.data.mode),
+        mode: parsePermissionMode(entry.data.mode) ?? defaultPermissionMode,
         ...(plan ? { plan } : {}),
       };
     }
@@ -99,7 +85,7 @@ export class GovernanceRuntime {
     await this.reload(ctx);
     if (epoch !== this.planning.generation) return;
     if (!ctx.sessionManager.getBranch().some((e: any) => e.customType === 'code-compat:state' && e.data?.version === 1)) {
-      this.state.mode = this.config.permissions.defaultMode ?? 'safe';
+      this.state.mode = this.config.permissions.defaultMode ?? defaultPermissionMode;
     }
     if (this.state.mode === 'plan') await this.planning.enter(ctx, undefined, forkDraft);
     const startup = await this.runHook('SessionStart', { source: 'startup', session_id: ctx.sessionManager.getSessionId() }, ctx);

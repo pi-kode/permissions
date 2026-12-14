@@ -20,16 +20,19 @@ Intercepts tool calls and evaluates them against the active permission mode and 
 
 #### Permission modes
 
-Run `/permissions` or `/permissions mode` to open the picker, or switch directly with `/permissions mode <mode>`. In the TUI the picker is searchable: type to filter modes and configured/session permission rules, use Up/Down or PgUp/PgDn to move, Enter to switch mode or inspect a rule, and Esc to cancel. Non-TUI and RPC sessions fall back to the plain mode selector.
+Run `/permissions` or `/permissions mode` to open the picker, or switch directly with `/permissions mode <mode>`. In the TUI the picker opens in place of the composer and is searchable: type to filter modes and configured/session permission rules, use Up/Down or PgUp/PgDn to move, Enter to switch mode or inspect a rule, and Esc to cancel. Non-TUI and RPC sessions fall back to the plain mode selector.
 
-- **Auto Accept** (`safe`, default): automatically allows workspace reads (`Read`, `Glob`, `Grep`, `TaskGet`, `TaskList`, `TaskOutput` within the workspace), read-only subagents (`Explore`, `Plan`), workflow tools, and non-dangerous read-only shell commands. Safe shell commands are limited to strict tokenization with no pipes, redirections, expansions, or compound operators: `ls` within the workspace; `cat`, `head`, `tail`, and `wc` on workspace files that are not sensitive (such as `.env*`, keys, credentials, or `.git`); `pwd`; and read-only git queries (`status`, `diff`, `log`, `show`, `blame`, `branch` listing, `rev-parse`, `describe`, `ls-files`, `ls-tree`, `grep`, `shortlog`) with dangerous output/execution options blocked. File mutations, other shell commands, paths outside the workspace, and sensitive files require approval unless matched by an `allow` rule; explicit `ask` and `deny` rules take precedence.
+- **Auto Accept** (`auto-accept`, default): automatically allows workspace reads (`Read`, `Glob`, `Grep`, `TaskGet`, `TaskList`, `TaskOutput` within the workspace), read-only subagents (`Explore`, `Plan`), workflow tools, and non-dangerous read-only shell commands. Safe shell commands are limited to strict tokenization with no pipes, redirections, expansions, or compound operators: `ls` within the workspace; `cat`, `head`, `tail`, and `wc` on workspace files that are not sensitive (such as `.env*`, keys, credentials, or `.git`); `pwd`; and read-only git queries (`status`, `diff`, `log`, `show`, `blame`, `branch` listing, `rev-parse`, `describe`, `ls-files`, `ls-tree`, `grep`, `shortlog`) with dangerous output/execution options blocked. `git --no-pager` is supported for these queries, and `git -C <workspace directory> status` works too. File mutations, other shell commands, paths outside the workspace, and sensitive files require approval unless matched by an `allow` rule; explicit `ask` and `deny` rules take precedence.
 - **Ask Everything** (`ask`): requires approval before every tool call, including reads and calls covered by `allow` rules. Session approvals are not reused. Explicit `deny` rules still block.
+- **Accept Edits** (`acceptEdits`): like Qwen Code's Auto-Edit, allows workspace reads and edits without prompting. Shell commands (including read-only shell commands) and edits that resolve outside the workspace still ask unless matched by an `allow` rule. Explicit `ask` and `deny` rules take precedence.
 - **Full Access** (`fullAccess`): allows operations without approval, including those covered by `ask` rules. Explicit `deny` rules still apply. Full Access does not grant operating-system privileges or bypass external sandboxes.
 - **Plan** (`plan`): blocks source edits and shell while the agent researches and drafts a plan. Restore the previous mode by approving the reviewed revision or explicitly leaving without approval via `/plan`.
 
-Legacy modes (`acceptEdits`, `dontAsk`, `bypassPermissions`) remain supported; legacy `default` session state is normalized to `safe` on restore. Mode selection is persisted per session branch.
+Use `/permissions mode acceptEdits` to stop approving routine edits without granting Full Access. For a command you trust in a trusted project, add an exact rule such as `/permissions allow Bash(npm test)`. Only allow commands whose effects you trust: a test or build script can execute arbitrary code, and permission rules are not an OS sandbox. To start new sessions in Accept Edits, set `permissions.defaultMode` to `acceptEdits`.
 
-Use `/permissions status` to inspect the active mode, loaded rules, session approval count, and session wildcard rules. While in Plan mode, use `/plan` to open the review instead of the mode picker. The agent can request approval with `ExitPlanMode`.
+The old `safe` ID is accepted in commands, settings, and saved sessions as an alias for `auto-accept`. Legacy `default` session state also restores as `auto-accept`. Legacy modes `dontAsk` and `bypassPermissions` remain supported. Mode selection is persisted per session branch.
+
+Use `/permissions status` to inspect the active mode (for example, `Auto Accept (auto-accept)`), loaded rules, session approval count, and session wildcard rules. While in Plan mode, use `/plan` to open the review instead of the mode picker. The agent can request approval with `ExitPlanMode`.
 
 #### Interactive approvals and session grants
 
@@ -104,7 +107,7 @@ Example `.pi/settings.json`:
 ```json
 {
   "permissions": {
-    "defaultMode": "safe",
+    "defaultMode": "auto-accept",
     "allow": ["Bash(npm test:*)"],
     "ask": ["Write(src/**)"],
     "deny": ["Bash(rm -rf:*)"]
