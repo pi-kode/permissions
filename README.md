@@ -93,6 +93,12 @@ Hooks receive a JSON payload on stdin and `CLAUDE_PROJECT_DIR` in their environm
   - Recursive delegation is disabled. Child tool calls are evaluated against the parent policy, and approvals route through the parent UI.
   - Supports `resume` by saved agent UUID (keeping the original role), `max_turns` (default 20, max 100), and `timeout` (default 600s, max 3600s).
 - **`AgentBatch`**: runs 1–8 independent subagent requests concurrently with a cap of 4 active children at once, preserving individual reports even when a sibling fails.
+- **Live dashboard**: open `/agents` or press **Ctrl+Shift+A** in the terminal to inspect subagents without leaving the parent session. Shows queued/running runs, current tool activity, live assistant text and tool output, and completed/failed/cancelled runs.
+  - **Tab / Shift+Tab / ← / →**: switch agents. **↑ / ↓ / PgUp / PgDn / Home**: scroll output. **f / End**: follow live output.
+  - **c**: cancel the selected queued or running agent; siblings continue. **Esc**: close the dashboard without cancelling work.
+  - Permission approvals stay in the parent UI; a child approval closes the dashboard so you can respond. The status widget indicates agents awaiting approval. Reopen the dashboard afterward.
+  - Retains up to 40 finished runs and the last 64,000 characters of live output per run in memory. Hidden reasoning is not displayed. History is cleared and active runs are cancelled when the parent session changes or closes; existing saved agent sessions remain available for resume.
+  - RPC/non-terminal `/agents` returns a text snapshot instead of an interactive view. The keyboard shortcut requires a terminal that distinguishes Ctrl+Shift+A; `/agents` works without it.
 
 ## Configuration
 

@@ -8,6 +8,7 @@ export async function harness(install: (pi: ExtensionAPI) => void) {
   const handlers = new Map<string, any[]>();
   const tools = new Map<string, any>();
   const commands = new Map<string, any>();
+  const shortcuts = new Map<string, any>();
   const listeners = new Map<string, any[]>();
   const entries: any[] = [];
   const answers: any[] = [];
@@ -28,6 +29,7 @@ export async function harness(install: (pi: ExtensionAPI) => void) {
     },
     registerTool: (tool: any) => tools.set(tool.name, tool),
     registerCommand: (name: string, value: any) => commands.set(name, value),
+    registerShortcut: (key: string, value: any) => shortcuts.set(key, value),
     appendEntry: (customType: string, data: any) =>
       entries.push({ type: 'custom', id: String(entries.length + 1), customType, data: structuredClone(data) }),
     sendMessage: () => {},
@@ -60,6 +62,7 @@ export async function harness(install: (pi: ExtensionAPI) => void) {
     root,
     tools,
     commands,
+    shortcuts,
     runtime,
     ctx,
     entries,
