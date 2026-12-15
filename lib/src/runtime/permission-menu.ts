@@ -52,13 +52,13 @@ export function selectSearchableMenu<T>(
         if (selected >= offset + visibleRows) offset = selected - visibleRows + 1;
         const visible = list.slice(offset, offset + visibleRows);
         const heading = truncateToWidth(theme.fg('accent', title), width);
-        const search = truncateToWidth(theme.fg('dim', `Search: ${query}${query ? '' : ' (type to filter modes and rules)'}`), width);
+        const search = truncateToWidth(theme.fg('dim', `Search: ${query}${query ? '' : ' (type to filter modes)'}`), width);
         const rows = visible.length
           ? visible.map((item, index) => {
               const text = `${offset + index === selected ? '›' : ' '} ${item.label}${item.detail ? ` — ${item.detail}` : ''}`;
               return offset + index === selected ? truncateToWidth(theme.fg('accent', text), width) : truncateToWidth(text, width);
             })
-          : [truncateToWidth(theme.fg('dim', 'No matching permissions'), width)];
+          : [truncateToWidth(theme.fg('dim', 'No matching modes'), width)];
         const range = list.length ? ` ${offset + 1}–${Math.min(offset + visibleRows, list.length)} of ${list.length}` : '';
         const hint = truncateToWidth(theme.fg('dim', `↑↓ move · PgUp/PgDn · Enter select · Esc cancel${range}`), width);
         lines = [heading, search, ...rows, hint].slice(0, Math.max(1, terminalRows));

@@ -20,7 +20,7 @@ Intercepts tool calls and evaluates them against the active permission mode and 
 
 #### Permission modes
 
-Run `/permissions` or `/permissions mode` to open the picker, or switch directly with `/permissions mode <mode>`. In the TUI the picker opens in place of the composer and is searchable: type to filter modes and configured/session permission rules, use Up/Down or PgUp/PgDn to move, Enter to switch mode or inspect a rule, and Esc to cancel. Non-TUI and RPC sessions fall back to the plain mode selector.
+Run `/permissions` or `/permissions mode` to open the picker, or switch directly with `/permissions mode <mode>`. In the TUI the picker opens in place of the composer and is searchable: type to filter access modes, use Up/Down or PgUp/PgDn to move, Enter to switch modes, and Esc to cancel. Non-TUI and RPC sessions fall back to the plain mode selector.
 
 - **Auto Accept** (`auto-accept`, default): automatically allows workspace reads (`Read`, `Glob`, `Grep`, `TaskGet`, `TaskList`, `TaskOutput` within the workspace), read-only subagents (`Explore`, `Plan`), workflow tools, and non-dangerous read-only shell commands. Safe shell commands are limited to strict tokenization with no pipes, redirections, expansions, or compound operators: `ls` within the workspace; `cat`, `head`, `tail`, and `wc` on workspace files that are not sensitive (such as `.env*`, keys, credentials, or `.git`); `pwd`; and read-only git queries (`status`, `diff`, `log`, `show`, `blame`, `branch` listing, `rev-parse`, `describe`, `ls-files`, `ls-tree`, `grep`, `shortlog`) with dangerous output/execution options blocked. `git --no-pager` is supported for these queries, and `git -C <workspace directory> status` works too. File mutations, other shell commands, paths outside the workspace, and sensitive files require approval unless matched by an `allow` rule; explicit `ask` and `deny` rules take precedence.
 - **Ask Everything** (`ask`): requires approval before every tool call, including reads and calls covered by `allow` rules. Session approvals are not reused. Explicit `deny` rules still block.
@@ -93,6 +93,12 @@ Hooks receive a JSON payload on stdin and `CLAUDE_PROJECT_DIR` in their environm
   - Recursive delegation is disabled. Child tool calls are evaluated against the parent policy, and approvals route through the parent UI.
   - Supports `resume` by saved agent UUID (keeping the original role), `max_turns` (default 20, max 100), and `timeout` (default 600s, max 3600s).
 - **`AgentBatch`**: runs 1–8 independent subagent requests concurrently with a cap of 4 active children at once, preserving individual reports even when a sibling fails.
+- **Live dashboard**: open `/agents` or press **Ctrl+Shift+A** in the terminal to inspect subagents without leaving the parent session. Shows queued/running runs, current tool activity, live assistant text and tool output, and completed/failed/cancelled runs.
+  - **Tab / Shift+Tab / ← / →**: switch agents. **↑ / ↓ / PgUp / PgDn / Home**: scroll output. **f / End**: follow live output.
+  - **c**: cancel the selected queued or running agent; siblings continue. **Esc**: close the dashboard without cancelling work.
+  - Permission approvals stay in the parent UI; a child approval closes the dashboard so you can respond. The status widget indicates agents awaiting approval. Reopen the dashboard afterward.
+  - Retains up to 40 finished runs and the last 64,000 characters of live output per run in memory. Hidden reasoning is not displayed. History is cleared and active runs are cancelled when the parent session changes or closes; existing saved agent sessions remain available for resume.
+  - RPC/non-terminal `/agents` returns a text snapshot instead of an interactive view. The keyboard shortcut requires a terminal that distinguishes Ctrl+Shift+A; `/agents` works without it.
 
 ## Configuration
 

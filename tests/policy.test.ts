@@ -103,6 +103,8 @@ test('Accept Edits is selectable and honors workspace boundaries and explicit ru
   h.answers.push('Accept Edits — allow workspace reads and edits; ask before shell commands');
   await command.handler('', h.ctx);
   assert.equal(restoreState(h.entries).mode, 'acceptEdits');
+  assert.equal(messages.length, 1, 'selecting a mode does not print the permissions summary');
+  await command.handler('status', h.ctx);
   assert.match(messages.at(-1)!, /^mode: Accept Edits \(acceptEdits\)/);
 
   const outside = await mkdtemp(join(tmpdir(), 'pi-outside-'));
@@ -873,13 +875,13 @@ test('Auto Accept never overrides ask/deny rules and Ask Everything still asks f
   assert.equal((await decide('Bash', { command: 'npm test' }, 'auto-accept', allowRule, '/tmp')).action, 'allow');
 });
 
-test('/permissions inline searchable menu filters modes and rules, selects modes and inspects rules', async t => {
+test('/permissions picker only displays and searches access modes', async t => {
   const h = await harness(install);
   t.after(() => h.close());
   h.runtime.config.permissions.allow = ['Bash(npm test:*)'];
   h.runtime.config.permissions.deny = ['Bash(rm -rf:*)'];
-  const notices: string[] = [];
-  h.ctx.ui.notify = (message: string) => notices.push(message);
+  const messages: string[] = [];
+  h.pi.sendMessage = ({ content }: { content: string }) => messages.push(content);
   const push = (panel: any, text: string) => { for (const ch of text) panel.handleInput(ch); };
   const matching: Record<string, string> = { '\x1b[B': 'tui.select.down', '\x1b[A': 'tui.select.up' };
   h.ctx.ui.custom = async (factory: any, config: any) => new Promise(resolve => {
@@ -891,8 +893,8 @@ test('/permissions inline searchable menu filters modes and rules, selects modes
     assert.match(initial, /Auto Accept — allow workspace reads and read-only commands; ask before edits/);
     assert.match(initial, /default/);
     assert.match(initial, /Accept Edits/);
-    assert.match(initial, /allow: Bash\(npm test:\*\)/);
-    assert.match(initial, /deny: Bash\(rm -rf:\*\)/);
+    assert.match(initial, /Plan — source edits and shell blocked/);
+    assert.doesNotMatch(initial, /npm test|rm -rf/);
     panel.handleInput('\x1b[B');
     assert.match(panel.render(100).join('\n'), /› Ask Everything/);
     panel.handleInput('\x1b[A');
@@ -907,48 +909,47 @@ test('/permissions inline searchable menu filters modes and rules, selects modes
   assert.equal(h.runtime.state.mode, 'fullAccess');
   assert.ok(h.entries.some(e => e.customType === 'code-compat:state' && e.data.mode === 'fullAccess'));
 
+  assert.deepEqual(messages, []);
+  await h.commands.get('permissions').handler('status', h.ctx);
+  assert.match(messages[0], /Bash\(npm test:\*\)/);
+
   const h2 = await harness(install);
   t.after(() => h2.close());
   h2.runtime.config.permissions.ask = ['Write(src/**)'];
-  const notices2: string[] = [];
-  h2.ctx.ui.notify = (message: string) => notices2.push(message);
   h2.answers.push('Allow Bash(echo:*) for session');
   await h2.emit('tool_call', { toolName: 'bash', input: { command: 'echo hello' } });
   h2.ctx.ui.custom = async (factory: any, config: any) => new Promise(resolve => {
     assert.equal(config.overlay, false);
     const terminal = { rows: 8, columns: 80 };
     const panel = factory({ terminal, requestRender() {} }, { fg: (_c: string, s: string) => s }, { matches: () => false }, resolve);
-    push(panel, 'src');
-    const filtered = panel.render(80).join('\n');
-    assert.match(filtered, /ask: Write\(src\/\*\*\)/);
-    assert.doesNotMatch(filtered, /Auto Accept|echo/);
-    for (let i = 0; i < 3; i++) panel.handleInput('\x7f');
-    push(panel, 'echo');
-    assert.match(panel.render(80).join('\n'), /session allow: Bash\(echo:\*\)/);
-    panel.handleInput('\r');
+    for (const query of ['src', 'echo']) {
+      push(panel, query);
+      assert.match(panel.render(80).join('\n'), /No matching modes/);
+      panel.handleInput('\x15');
+    }
+    panel.handleInput('\x1b');
   });
-  await h2.commands.get('permissions').handler('', h2.ctx);
+  assert.ok(h2.entries.some(e => e.customType === 'pk:permission-rule' && e.data.rule === 'Bash(echo:*)'));
+  await h2.commands.get('permissions').handler('mode', h2.ctx);
   assert.equal(h2.runtime.state.mode, 'auto-accept');
-  assert.ok(notices2.some(message => message === 'session allow rule: Bash(echo:*)'));
 
   const h3 = await harness(install);
   t.after(() => h3.close());
   await h3.commands.get('permissions').handler('mode fullAccess', h3.ctx);
-  h3.runtime.config.permissions.allow = Array.from({ length: 20 }, (_, i) => `Read(file-${i})`);
   h3.ctx.ui.custom = async (factory: any) => new Promise(resolve => {
-    const terminal = { rows: 24, columns: 40 };
+    const terminal = { rows: 8, columns: 40 };
     const keys = { matches: (data: string, key: string) => data === 'pgdn' && key === 'tui.select.pageDown' };
     const panel = factory({ terminal, requestRender() {} }, { fg: (_c: string, s: string) => s }, keys, resolve);
-    assert.equal(panel.render(40).length, 11, 'the inline menu caps its visible items');
+    assert.equal(panel.render(40).length, 7, 'the inline menu caps its visible items');
     panel.handleInput('pgdn');
-    assert.match(panel.render(40).join('\n'), /› allow: Read\(file-3\)/);
+    assert.match(panel.render(40).join('\n'), /› Plan/);
     terminal.rows = 5;
-    assert.match(panel.render(40).join('\n'), /› allow: Read\(file-3\)/);
+    assert.match(panel.render(40).join('\n'), /› Plan/);
     assert.equal(panel.render(40).length, 4, 'height-only resize shrinks the list');
     push(panel, 'no-such-permission');
     const empty = panel.render(40);
     assert.ok(empty.length <= 5);
-    assert.match(empty.join('\n'), /No matching permissions/);
+    assert.match(empty.join('\n'), /No matching modes/);
     panel.handleInput('\x1b');
   });
   await h3.commands.get('permissions').handler('', h3.ctx);

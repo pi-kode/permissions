@@ -76,30 +76,13 @@ export function installGovernance(pi: ExtensionAPI, createSession = createAgentS
     sessionApprovals: grants.size,
     sessionRules: [...sessionRules],
   }));
-  type PermissionChoice =
-    | { kind: 'mode'; mode: (typeof selectableModes)[number] }
-    | { kind: 'rule'; ruleKind: string; rule: string };
-
-  const permissionMenuItems = (): MenuItem<PermissionChoice>[] => [
-    ...selectableModes.map((mode, index): MenuItem<PermissionChoice> => ({
+  const permissionMenuItems = (): MenuItem<(typeof selectableModes)[number]>[] =>
+    selectableModes.map((mode, index) => ({
       label: choices[index],
       detail: mode === (r.config.permissions.defaultMode ?? defaultPermissionMode) ? 'default' : undefined,
       searchText: `mode ${mode} ${choices[index]}`,
-      value: { kind: 'mode', mode },
-    })),
-    ...(['allow', 'ask', 'deny'] as const).flatMap(kind =>
-      r.config.permissions[kind].map((rule): MenuItem<PermissionChoice> => ({
-        label: `${kind}: ${rule}`,
-        searchText: `rule ${kind} ${rule}`,
-        value: { kind: 'rule', ruleKind: kind, rule },
-      })),
-    ),
-    ...[...sessionRules].map((rule): MenuItem<PermissionChoice> => ({
-      label: `session allow: ${rule}`,
-      searchText: `rule session allow ${rule}`,
-      value: { kind: 'rule', ruleKind: 'session allow', rule },
-    })),
-  ];
+      value: mode,
+    }));
 
   const wildcards = (aliased: string, input: any, target?: string, cwd = ''): string[] => {
     const out: string[] = [];
@@ -146,20 +129,15 @@ export function installGovernance(pi: ExtensionAPI, createSession = createAgentS
       let [operation, ...rest] = args.trim().split(/\s+/);
       let value = rest.join(' ');
       const epoch = r.planning.generation;
-      if (!operation || (operation === 'mode' && !value)) {
+      const openedPicker = !operation || (operation === 'mode' && !value);
+      if (openedPicker) {
         if (r.state.mode === 'plan') throw Error('Use /plan to leave Plan mode, or ExitPlanMode to request approval');
         if (!ctx.hasUI) throw Error(modeUsage);
         if (ctx.mode === 'tui' && typeof ctx.ui.custom === 'function') {
-          const picked = await selectSearchableMenu(ctx, 'Permissions — search modes and rules', permissionMenuItems());
+          const picked = await selectSearchableMenu(ctx, 'Permission mode', permissionMenuItems());
           if (!picked || epoch !== r.planning.generation) return;
-          if (picked.kind === 'rule') {
-            ctx.ui.notify(`${picked.ruleKind} rule: ${picked.rule}`, 'info');
-            await r.reload(ctx);
-            showPermissions();
-            return;
-          }
           operation = 'mode';
-          value = picked.mode;
+          value = picked;
         } else {
           const selected = await ctx.ui.select('Permission mode', choices);
           if (!selected || epoch !== r.planning.generation) return;
@@ -197,7 +175,7 @@ export function installGovernance(pi: ExtensionAPI, createSession = createAgentS
         r.message(`Saved ${operation} rule to ${file}`);
       }
       await r.reload(ctx);
-      showPermissions();
+      if (!openedPicker) showPermissions();
     },
   });
 
